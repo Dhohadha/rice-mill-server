@@ -62,33 +62,6 @@ function formatISTDateTime(date) {
   });
 }
 
-function parseIncomingTimestamp(rawTs) {
-  const now = new Date();
-  if (!rawTs) return now;
-  if (rawTs instanceof Date) {
-    if (Number.isNaN(rawTs.getTime())) return now;
-    return Math.abs(now.getTime() - rawTs.getTime()) > 15 * 60 * 1000 ? now : rawTs;
-  }
-  const str = String(rawTs).trim();
-  if (!str) return now;
-
-  // Device sends "YYYY-MM-DD HH:mm:ss" without offset. Compare IST (+05:30) and UTC (Z)
-  // against server reception time; if the clock is drifted > 15 min, fall back to server now.
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(str)) {
-    const isoBase = str.replace(' ', 'T');
-    const candidates = [new Date(`${isoBase}+05:30`), new Date(`${isoBase}Z`)]
-      .filter(d => !Number.isNaN(d.getTime()));
-    if (candidates.length === 0) return now;
-    candidates.sort((a, b) => Math.abs(now.getTime() - a.getTime()) - Math.abs(now.getTime() - b.getTime()));
-    const best = candidates[0];
-    return Math.abs(now.getTime() - best.getTime()) > 15 * 60 * 1000 ? now : best;
-  }
-
-  const parsed = new Date(str);
-  if (Number.isNaN(parsed.getTime())) return now;
-  return Math.abs(now.getTime() - parsed.getTime()) > 15 * 60 * 1000 ? now : parsed;
-}
-
 // Initialize Firebase Admin
 try {
   const serviceAccount = require('./service_account_key.json');
@@ -152,7 +125,7 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI)
       }
 
       // Repair records previously stored +5h30m ahead when EC2 UTC parsed naive IST timestamps as UTC
-      const futureCutoff = new Date(Date.now() + 5 * 60 * 1000);
+      const futureCutoff = new Date(Date.now() + 2 * 60 * 1000);
       const futureShiftRes = await MeterData.updateMany(
         { timestamp: { $gt: futureCutoff } },
         [{ $set: { timestamp: { $subtract: ['$timestamp', 330 * 60 * 1000] } } }]
@@ -454,7 +427,8 @@ mqttClient.on('message', async (topic, message) => {
         (payload.status === 'error' && (payload.error == 226 || payload.err == 226 || payload.code == 226 || payload.Code == 226 || payload.errorCode == 226 || payload.ErrorCode == 226 || payload.message == '226' || payload.msg == '226'))
       );
 
-      const incomingTimestamp = parseIncomingTimestamp(payload.Timestamp || payload.timestamp);
+      // Always use server reception time (represented in IST) rather than trusting device Timestamp
+      const incomingTimestamp = new Date();
       const previousStatus = deviceStatuses.get(deviceId) || 'online';
       const currentStatus = (payload.status === 'error' || isError226) ? 'offline' : 'online';
       let statusChanged = false;

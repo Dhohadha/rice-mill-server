@@ -126,12 +126,19 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI)
 
       // Repair records previously stored +5h30m ahead when EC2 UTC parsed naive IST timestamps as UTC
       const futureCutoff = new Date(Date.now() + 2 * 60 * 1000);
-      const futureShiftRes = await MeterData.updateMany(
-        { timestamp: { $gt: futureCutoff } },
-        [{ $set: { timestamp: { $subtract: ['$timestamp', 330 * 60 * 1000] } } }]
-      );
-      if (futureShiftRes.modifiedCount > 0) {
-        console.log(`🕒 Shifted ${futureShiftRes.modifiedCount} future UTC-misinterpreted MeterData timestamps back by 5h30m to IST`);
+      const futureDocs = await MeterData.find({ timestamp: { $gt: futureCutoff } })
+        .select('_id timestamp')
+        .lean();
+      if (futureDocs.length > 0) {
+        await MeterData.bulkWrite(
+          futureDocs.map(doc => ({
+            updateOne: {
+              filter: { _id: doc._id },
+              update: { $set: { timestamp: new Date(new Date(doc.timestamp).getTime() - 330 * 60 * 1000) } }
+            }
+          }))
+        );
+        console.log(`🕒 Shifted ${futureDocs.length} future UTC-misinterpreted MeterData timestamps back by 5h30m to IST`);
       }
       // Set default PF limit to 0.85 for all users who have the old default (0.90) or haven't set one
       await UserSettings.updateMany(
@@ -996,7 +1003,7 @@ app.get('/api/history', async (req, res) => {
 
     // console.log(`📊 Fetching history for range: ${range}`);
     const { deviceId } = req.query;
-    const query = { timestamp: { $gte: startDate } };
+    const query = { timestamp: { $gte: startDate, $lte: now } };
     if (deviceId) query.deviceId = deviceId;
     
     const data = await MeterData.find(query).sort({ timestamp: 1 });

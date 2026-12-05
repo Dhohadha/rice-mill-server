@@ -62,6 +62,33 @@ function formatISTDateTime(date) {
   });
 }
 
+function parseIncomingTimestamp(rawTs) {
+  const now = new Date();
+  if (!rawTs) return now;
+  if (rawTs instanceof Date) {
+    if (Number.isNaN(rawTs.getTime())) return now;
+    return Math.abs(now.getTime() - rawTs.getTime()) > 15 * 60 * 1000 ? now : rawTs;
+  }
+  const str = String(rawTs).trim();
+  if (!str) return now;
+
+  // Device sends "YYYY-MM-DD HH:mm:ss" without offset. Compare IST (+05:30) and UTC (Z)
+  // against server reception time; if the clock is drifted > 15 min, fall back to server now.
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(str)) {
+    const isoBase = str.replace(' ', 'T');
+    const candidates = [new Date(`${isoBase}+05:30`), new Date(`${isoBase}Z`)]
+      .filter(d => !Number.isNaN(d.getTime()));
+    if (candidates.length === 0) return now;
+    candidates.sort((a, b) => Math.abs(now.getTime() - a.getTime()) - Math.abs(now.getTime() - b.getTime()));
+    const best = candidates[0];
+    return Math.abs(now.getTime() - best.getTime()) > 15 * 60 * 1000 ? now : best;
+  }
+
+  const parsed = new Date(str);
+  if (Number.isNaN(parsed.getTime())) return now;
+  return Math.abs(now.getTime() - parsed.getTime()) > 15 * 60 * 1000 ? now : parsed;
+}
+
 // Initialize Firebase Admin
 try {
   const serviceAccount = require('./service_account_key.json');
@@ -122,6 +149,16 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI)
       });
       if (result.deletedCount > 0) {
         console.log(`🧹 Cleaned up ${result.deletedCount} invalid MeterData records`);
+      }
+
+      // Repair records previously stored +5h30m ahead when EC2 UTC parsed naive IST timestamps as UTC
+      const futureCutoff = new Date(Date.now() + 5 * 60 * 1000);
+      const futureShiftRes = await MeterData.updateMany(
+        { timestamp: { $gt: futureCutoff } },
+        [{ $set: { timestamp: { $subtract: ['$timestamp', 330 * 60 * 1000] } } }]
+      );
+      if (futureShiftRes.modifiedCount > 0) {
+        console.log(`🕒 Shifted ${futureShiftRes.modifiedCount} future UTC-misinterpreted MeterData timestamps back by 5h30m to IST`);
       }
       // Set default PF limit to 0.85 for all users who have the old default (0.90) or haven't set one
       await UserSettings.updateMany(
@@ -417,7 +454,7 @@ mqttClient.on('message', async (topic, message) => {
         (payload.status === 'error' && (payload.error == 226 || payload.err == 226 || payload.code == 226 || payload.Code == 226 || payload.errorCode == 226 || payload.ErrorCode == 226 || payload.message == '226' || payload.msg == '226'))
       );
 
-      const incomingTimestamp = payload.Timestamp ? new Date(payload.Timestamp) : new Date();
+      const incomingTimestamp = parseIncomingTimestamp(payload.Timestamp || payload.timestamp);
       const previousStatus = deviceStatuses.get(deviceId) || 'online';
       const currentStatus = (payload.status === 'error' || isError226) ? 'offline' : 'online';
       let statusChanged = false;
@@ -997,7 +1034,7 @@ app.get('/api/history', async (req, res) => {
     let chartData = data;
     if (range !== 'hour' && data.length > 200) {
       const step = Math.floor(data.length / 200);
-      chartData = data.filter((_, i) => i % step === 0);
+      chartData = data.filter((_, i) => i % step === 0 || i === data.length - 1);
     }
 
     res.json(chartData.map(d => ({ 
@@ -1222,8 +1259,7 @@ app.get('/api/daily-usage', async (req, res) => {
     const { fromDate, deviceId } = req.query; 
     if (!fromDate || !deviceId) return res.status(400).json({ error: 'fromDate and deviceId are required' });
 
-    const start = new Date(fromDate);
-    start.setHours(0,0,0,0);
+    const start = getISTMidnight(fromDate);
     
     // 1. Get archived totals from start date (excluding today)
     const usages = await DailyUsage.find({ 
@@ -1354,9 +1390,11 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
     const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     
     for (let i = limit - 1; i >= 0; i--) {
-      const targetDate = new Date();
-      targetDate.setDate(targetDate.getDate() - i);
-      targetDate.setHours(0, 0, 0, 0);
+      const targetDate = getISTMidnight(new Date(Date.now() - i * 24 * 60 * 60 * 1000));
+      const istDayName = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Kolkata',
+        weekday: 'short'
+      }).format(targetDate);
 
       let kwh = 0;
       if (i === 0) {
@@ -1377,7 +1415,7 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
       // Only include day if data was recorded (kwh > 0) OR if it's Today (i === 0)
       if (kwh > 0 || i === 0) {
         results.push({
-          label: dayNames[targetDate.getDay()],
+          label: istDayName || dayNames[targetDate.getDay()],
           fullDate: targetDate,
           kwh: kwh
         });
@@ -1397,7 +1435,7 @@ app.get('/api/analysis/period-stats', async (req, res) => {
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
     
     const start = fromDate ? new Date(fromDate) : getISTMidnight(new Date());
-    const end = toDate ? new Date(toDate) : new Date();
+    const end = toDate ? new Date(toDate) : getISTEndOfDay(new Date());
     const todayStart = getISTMidnight(new Date());
 
     // 1. Get History from DailyUsage (up to yesterday)
@@ -1691,8 +1729,8 @@ app.get('/api/analysis/monthly-usage', async (req, res) => {
       { $match: { deviceId } },
       { $group: {
         _id: {
-          year: { $year: "$date" },
-          month: { $month: "$date" }
+          year: { $year: { date: "$date", timezone: "Asia/Kolkata" } },
+          month: { $month: { date: "$date", timezone: "Asia/Kolkata" } }
         },
         totalKWh: { $sum: "$totalKWh" },
         totalKVAh: { $sum: "$totalKVAh" },

@@ -3,6 +3,7 @@ const router = express.Router();
 const User = require('../models/User');
 const Device = require('../models/Device');
 const DeviceToken = require('../models/DeviceToken');
+const MeterData = require('../models/MeterData');
 const admin = require('firebase-admin');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 
@@ -74,6 +75,18 @@ router.post('/sync', verifyToken, async (req, res) => {
         userObj.millName = dev.deviceName;
       }
     }
+
+    // Detect which assigned devices have Meter 2 telemetry recorded
+    const dualMeterDevices = [];
+    for (const dId of (userObj.assignedDevices || [])) {
+      const trimmed = String(dId || '').trim();
+      if (!trimmed) continue;
+      if (await MeterData.exists({ deviceId: `${trimmed}__M2` })) {
+        dualMeterDevices.push(trimmed);
+      }
+    }
+    userObj.dualMeterDevices = dualMeterDevices;
+
     res.json({ ...userObj, isRegistered: true });
   } catch (err) {
     console.error('Error syncing user:', err);

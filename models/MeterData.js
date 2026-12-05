@@ -2,7 +2,9 @@ const mongoose = require('mongoose');
 
 const meterDataSchema = new mongoose.Schema({
   deviceId: { type: String, default: 'RICE_MILL_001', index: true },
+  parentDeviceId: { type: String, index: true },
   meterId: { type: Number, default: 1 },
+  hasMeter2: { type: Boolean, default: false },
   KW: Number,
   KW_R: Number,
   KW_Y: Number,

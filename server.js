@@ -114,8 +114,12 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI)
   .then(async () => {
     console.log('MongoDB connected');
     try {
-      // Cleanup bad records that might break today's consumption logic
-      const result = await MeterData.deleteMany({ $or: [{ KWH: 0 }, { KWH: null }, { KWH: { $exists: false } }] });
+      // Cleanup bad records that might break today's consumption logic (preserve dual-meter Meter 2 records even when TotalWh1 starts at 0)
+      const result = await MeterData.deleteMany({
+        deviceId: { $not: /__M2$/ },
+        meterId: { $ne: 2 },
+        $or: [{ KWH: 0 }, { KWH: null }, { KWH: { $exists: false } }]
+      });
       if (result.deletedCount > 0) {
         console.log(`🧹 Cleaned up ${result.deletedCount} invalid MeterData records`);
       }
@@ -159,13 +163,19 @@ mqttClient.on('connect', () => {
   });
 });
 
-// Throttle control for saving data (per device)
+// Throttle control for saving data (per device/meter stream)
 const lastSaveTimes = new Map();
 const SAVE_INTERVAL = 60 * 1000; // 1 minute
 const deviceStatuses = new Map(); // Track online/offline status
 const deviceTrippedStates = new Map(); // Track power-off/trip state: alert ONCE per trip until power recovers
 const lastOnlineTimes = new Map(); // Track last known active online timestamp
 const offlineSinceTimes = new Map(); // Track exact timestamp when power went off / device went offline
+
+const METER2_SUFFIX = '__M2';
+const isMeter2Id = (id) => typeof id === 'string' && id.endsWith(METER2_SUFFIX);
+const getBaseDeviceId = (id) => (isMeter2Id(id) ? id.slice(0, -METER2_SUFFIX.length) : id);
+const getMeter2DeviceId = (id) => `${getBaseDeviceId(id)}${METER2_SUFFIX}`;
+const getDisplayDeviceLabel = (id) => (isMeter2Id(id) ? `${getBaseDeviceId(id)} (Meter 2)` : id);
 
 // Initialize device status and power-off history on startup
 async function initDeviceStatuses() {
@@ -227,6 +237,120 @@ setInterval(() => {
 // Consecutive breach counters to prevent transient spikes
 // Key structure: `${userEmail}_${deviceId}_${alertType}`
 const consecutiveBreachCounts = {};
+
+async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPayload) {
+  const User = require('./models/User');
+  const usersWithAccess = await User.find({ assignedDevices: baseDeviceId });
+  const displayLabel = getDisplayDeviceLabel(targetDeviceId);
+
+  for (const user of usersWithAccess) {
+    let settings = await UserSettings.findOne({ userEmail: user.email });
+    if (!settings) {
+      settings = new UserSettings({ userEmail: user.email });
+      await settings.save();
+    }
+
+    const pfVal = targetPayload.PF != null ? Number(targetPayload.PF) : null;
+    const pfLimitVal = (settings && settings.pfLimit != null) ? Number(settings.pfLimit) : null;
+    const kvaVal = targetPayload.KVA != null ? Number(targetPayload.KVA) : null;
+    const kwVal = targetPayload.KW != null ? Number(targetPayload.KW) : null;
+    const cmdLimitVal = (settings && settings.cmdLimit != null) ? Number(settings.cmdLimit) : null;
+    const powerLimitVal = (settings && settings.powerLimit != null) ? Number(settings.powerLimit) : null;
+
+    const alertsToCheck = [
+      {
+        type: 'CMD',
+        isBreached: Boolean(kvaVal != null && cmdLimitVal != null && kvaVal > cmdLimitVal),
+        msg: `[${displayLabel}] CMD Alert: Current kVA (${kvaVal}) exceeded limit (${cmdLimitVal})!`
+      },
+      {
+        type: 'POWER',
+        isBreached: Boolean(kwVal != null && powerLimitVal != null && kwVal > powerLimitVal),
+        msg: `[${displayLabel}] POWER Alert: Current kW (${kwVal}) exceeded limit (${powerLimitVal})!`
+      },
+      {
+        type: 'PF',
+        isBreached: Boolean(kvaVal != null && kvaVal >= 10 && kwVal != null && kwVal >= 10 && pfVal != null && pfLimitVal != null && pfVal < pfLimitVal),
+        msg: `[${displayLabel}] PF Alert: Current PF (${pfVal != null ? pfVal.toFixed(3) : 'N/A'}) fell below limit (${pfLimitVal != null ? pfLimitVal.toFixed(2) : 'N/A'})!`
+      }
+    ];
+
+    const alerts = [];
+
+    for (const alertCheck of alertsToCheck) {
+      const key = `${user.email}_${targetDeviceId}_${alertCheck.type}`;
+
+      if (alertCheck.isBreached) {
+        consecutiveBreachCounts[key] = (consecutiveBreachCounts[key] || 0) + 1;
+
+        // Trigger alert on exactly the 7th consecutive breach and reset counter
+        if (consecutiveBreachCounts[key] === 7) {
+          alerts.push({ type: alertCheck.type, msg: alertCheck.msg });
+          consecutiveBreachCounts[key] = 0;
+        }
+      } else if (consecutiveBreachCounts[key] > 0) {
+        consecutiveBreachCounts[key] = 0;
+      }
+    }
+
+    for (const alert of alerts) {
+      const normalizedEmail = user.email.toLowerCase();
+      // Prevent spamming the same user with the same alert type on the same meter within 5 minutes
+      const recentAlert = await Notification.findOne({
+        deviceId: targetDeviceId,
+        type: alert.type,
+        userEmail: { $in: [user.email, normalizedEmail] },
+        timestamp: { $gte: new Date(Date.now() - 5 * 60 * 1000) }
+      });
+
+      if (!recentAlert) {
+        await new Notification({
+          deviceId: targetDeviceId,
+          title: 'Limit Exceeded',
+          message: alert.msg,
+          type: alert.type,
+          userEmail: normalizedEmail
+        }).save();
+
+        // Send FCM push notifications to THIS user specifically
+        try {
+          const tokens = await DeviceToken.find({ userEmail: normalizedEmail });
+          const registrationTokens = tokens.map(t => t.token);
+
+          if (registrationTokens.length > 0) {
+            const fcmMessage = {
+              data: {
+                title: `⚠️ Alert: ${displayLabel}`,
+                body: alert.msg,
+                alertId: alert.type === 'PF' ? 'PF' : `ALERT_${Date.now()}`,
+                deviceId: targetDeviceId,
+              },
+              tokens: registrationTokens,
+              android: {
+                priority: 'high',
+              },
+            };
+
+            const response = await admin.messaging().sendEachForMulticast(fcmMessage);
+            console.log(`📲 Successfully sent ${response.successCount} push notifications to ${user.email}`);
+
+            if (response.failureCount > 0) {
+              const failedTokens = [];
+              response.responses.forEach((resp, idx) => {
+                if (!resp.success) failedTokens.push(registrationTokens[idx]);
+              });
+              if (failedTokens.length > 0) {
+                await DeviceToken.deleteMany({ token: { $in: failedTokens } });
+              }
+            }
+          }
+        } catch (fcmErr) {
+          console.error(`❌ FCM Send Error for ${user.email}:`, fcmErr.message);
+        }
+      }
+    }
+  }
+}
 
 // Process incoming MQTT messages
 mqttClient.on('message', async (topic, message) => {
@@ -321,9 +445,24 @@ mqttClient.on('message', async (topic, message) => {
         statusChanged = true;
       }
 
-      // Map incoming fields to schema fields (New Format Support)
+      // Detect Meter 2 fields in dual-meter payload (*1 suffix)
+      const hasMeter2InPayload = (
+        payload.TotalWatts1 !== undefined ||
+        payload.TotalKW1 !== undefined ||
+        payload.TotalVA1 !== undefined ||
+        payload.TotalKVA1 !== undefined ||
+        payload.TotalPF1 !== undefined ||
+        payload.TotalWh1 !== undefined ||
+        payload.TotalVAh1 !== undefined
+      );
+      const meter2DeviceId = getMeter2DeviceId(deviceId);
+      const hasKnownMeter2 = hasMeter2InPayload || deviceStatuses.has(meter2DeviceId) || await MeterData.exists({ deviceId: meter2DeviceId });
+
+      // Map incoming fields to schema fields (New Format Support - Meter 1)
       if (payload.MeterID !== undefined) {
         payload.meterId = payload.MeterID;
+      } else {
+        payload.meterId = 1;
       }
       if (payload.Code !== undefined) {
         payload.errorCode = payload.Code;
@@ -424,6 +563,8 @@ mqttClient.on('message', async (topic, message) => {
       payload.capacitorCount = capacitorCount;
       payload.deviceType = deviceType;
       payload.deviceId = deviceId;
+      payload.parentDeviceId = deviceId;
+      payload.hasMeter2 = Boolean(hasKnownMeter2);
       payload.status = currentStatus;
       payload.timestamp = currentStatus === 'offline'
         ? (offlineSinceTimes.get(deviceId) || incomingTimestamp)
@@ -442,8 +583,62 @@ mqttClient.on('message', async (topic, message) => {
         lastSaveTimes.set(deviceId, now);
       }
 
-      // Emit data over WebSockets to specific device room
+      // Emit data over WebSockets to specific device room (Meter 1)
       io.to(payload.deviceId).emit('meterData', payload);
+
+      // Process & emit Meter 2 independent stream if dual-meter payload or existing Meter 2 went offline
+      let meter2Payload = null;
+      if (hasMeter2InPayload || (hasKnownMeter2 && currentStatus === 'offline')) {
+        if (currentStatus === 'online') {
+          lastOnlineTimes.set(meter2DeviceId, incomingTimestamp);
+          offlineSinceTimes.delete(meter2DeviceId);
+          deviceStatuses.set(meter2DeviceId, 'online');
+          deviceTrippedStates.set(meter2DeviceId, false);
+        } else {
+          if (!offlineSinceTimes.has(meter2DeviceId)) {
+            offlineSinceTimes.set(meter2DeviceId, lastOnlineTimes.get(meter2DeviceId) || payload.timestamp);
+          }
+          deviceStatuses.set(meter2DeviceId, 'offline');
+        }
+
+        const kw2Raw = (payload.TotalKW1 != null && Number(payload.TotalKW1) !== 0)
+          ? Number(payload.TotalKW1)
+          : (payload.TotalWatts1 != null ? Number(payload.TotalWatts1) : Number(payload.TotalKW1 ?? 0));
+        const kva2Raw = (payload.TotalKVA1 != null && Number(payload.TotalKVA1) !== 0)
+          ? Number(payload.TotalKVA1)
+          : (payload.TotalVA1 != null ? Number(payload.TotalVA1) : Number(payload.TotalKVA1 ?? 0));
+
+        meter2Payload = {
+          deviceId: meter2DeviceId,
+          parentDeviceId: deviceId,
+          meterId: 2,
+          hasMeter2: true,
+          KW: kw2Raw / 1000,
+          KVA: kva2Raw / 1000,
+          PF: payload.TotalPF1 != null ? Number(payload.TotalPF1) : 0,
+          KWH: payload.TotalWh1 != null ? Number(payload.TotalWh1) : 0,
+          KVAH: payload.TotalVAh1 != null ? Number(payload.TotalVAh1) : 0,
+          capacitors: currentCapacitorStatesMap,
+          capacitorCount,
+          deviceType,
+          status: currentStatus,
+          timestamp: currentStatus === 'offline'
+            ? (offlineSinceTimes.get(meter2DeviceId) || payload.timestamp)
+            : incomingTimestamp,
+          LastFailure: payload.LastFailure,
+          SignalQuality: payload.SignalQuality,
+          ...(isError226 ? { errorCode: 226, errorMessage: 'APFC Panel Power off/MCCB Tripped' } : {}),
+        };
+
+        const lastSaveTime2 = lastSaveTimes.get(meter2DeviceId) || 0;
+        if (statusChanged || (now - lastSaveTime2 >= SAVE_INTERVAL)) {
+          const newData2 = new MeterData(meter2Payload);
+          await newData2.save();
+          lastSaveTimes.set(meter2DeviceId, now);
+        }
+
+        io.to(meter2DeviceId).emit('meterData', meter2Payload);
+      }
 
       // Handle Error 226 (Power Off / MCCB Tripped Alert)
       // Trigger strictly ONCE per trip episode until power recovers
@@ -516,121 +711,10 @@ mqttClient.on('message', async (topic, message) => {
           console.log(`🔌 [POWER RECOVERY] Device ${deviceId} power recovered / back ONLINE. Trip alert re-armed.`);
           deviceTrippedStates.set(deviceId, false);
         }
-        // Alert Check (Per User)
-        const User = require('./models/User');
-        const usersWithAccess = await User.find({ assignedDevices: payload.deviceId });
-        
-        for (const user of usersWithAccess) {
-          let settings = await UserSettings.findOne({ userEmail: user.email });
-          if (!settings) {
-            settings = new UserSettings({ userEmail: user.email });
-            await settings.save();
-          }
-
-          const pfVal = payload.PF != null ? Number(payload.PF) : null;
-          const pfLimitVal = (settings && settings.pfLimit != null) ? Number(settings.pfLimit) : null;
-          const kvaVal = payload.KVA != null ? Number(payload.KVA) : null;
-          const kwVal = payload.KW != null ? Number(payload.KW) : null;
-          const cmdLimitVal = (settings && settings.cmdLimit != null) ? Number(settings.cmdLimit) : null;
-          const powerLimitVal = (settings && settings.powerLimit != null) ? Number(settings.powerLimit) : null;
-
-          const alertsToCheck = [
-            {
-              type: 'CMD',
-              isBreached: Boolean(kvaVal != null && cmdLimitVal != null && kvaVal > cmdLimitVal),
-              msg: `CMD Alert: Current kVA (${kvaVal}) exceeded limit (${cmdLimitVal})!`
-            },
-            {
-              type: 'POWER',
-              isBreached: Boolean(kwVal != null && powerLimitVal != null && kwVal > powerLimitVal),
-              msg: `POWER Alert: Current kW (${kwVal}) exceeded limit (${powerLimitVal})!`
-            },
-            {
-              type: 'PF',
-              isBreached: Boolean(kvaVal != null && kvaVal >= 10 && kwVal != null && kwVal >= 10 && pfVal != null && pfLimitVal != null && pfVal < pfLimitVal),
-              msg: `PF Alert: Current PF (${pfVal != null ? pfVal.toFixed(3) : 'N/A'}) fell below limit (${pfLimitVal != null ? pfLimitVal.toFixed(2) : 'N/A'})!`
-            }
-          ];
-
-          const alerts = [];
-
-          for (const alertCheck of alertsToCheck) {
-            const key = `${user.email}_${payload.deviceId}_${alertCheck.type}`;
-            
-            if (alertCheck.isBreached) {
-              consecutiveBreachCounts[key] = (consecutiveBreachCounts[key] || 0) + 1;
-              // console.log(`⚠️  [Alert Check] ${key} - consecutive breaches: ${consecutiveBreachCounts[key]}/7`);
-              
-              // Trigger alert on exactly the 7th consecutive breach and reset counter
-              if (consecutiveBreachCounts[key] === 7) {
-                alerts.push({ type: alertCheck.type, msg: alertCheck.msg });
-                consecutiveBreachCounts[key] = 0;
-              }
-            } else {
-              // Reset counter when value is back in the normal range
-              if (consecutiveBreachCounts[key] > 0) {
-                // console.log(`✅ [Alert Recovered] ${key} - reset breach counter to 0`);
-                consecutiveBreachCounts[key] = 0;
-              }
-            }
-          }
-
-          for (let alert of alerts) {
-            // Prevent spamming the same user with the same alert type within 5 minutes
-            const recentAlert = await Notification.findOne({
-              type: alert.type,
-              userEmail: user.email, // We should add userEmail to Notification model too
-              timestamp: { $gte: new Date(Date.now() - 5 * 60 * 1000) }
-            });
-            
-            if (!recentAlert) {
-              await new Notification({ 
-                deviceId: payload.deviceId,
-                title: `Limit Exceeded`, 
-                message: alert.msg, 
-                type: alert.type,
-                userEmail: user.email.toLowerCase() 
-              }).save();
-              
-              // Send FCM push notifications to THIS user specifically
-              try {
-                const normalizedEmail = user.email.toLowerCase();
-                const tokens = await DeviceToken.find({ userEmail: normalizedEmail });
-                const registrationTokens = tokens.map(t => t.token);
-
-                if (registrationTokens.length > 0) {
-                  const message = {
-                    data: {
-                      title: `⚠️ Alert: ${payload.deviceId}`,
-                      body: alert.msg,
-                      alertId: alert.type === 'PF' ? 'PF' : `ALERT_${Date.now()}`,
-                      deviceId: payload.deviceId,
-                    },
-                    tokens: registrationTokens,
-                    android: {
-                      priority: 'high',
-                    },
-                  };
-
-                  const response = await admin.messaging().sendEachForMulticast(message);
-                  console.log(`📲 Successfully sent ${response.successCount} push notifications to ${user.email}`);
-                  
-                  // Cleanup invalid tokens
-                  if (response.failureCount > 0) {
-                    const failedTokens = [];
-                    response.responses.forEach((resp, idx) => {
-                      if (!resp.success) failedTokens.push(registrationTokens[idx]);
-                    });
-                    if (failedTokens.length > 0) {
-                      await DeviceToken.deleteMany({ token: { $in: failedTokens } });
-                    }
-                  }
-                }
-              } catch (fcmErr) {
-                console.error(`❌ FCM Send Error for ${user.email}:`, fcmErr.message);
-              }
-            }
-          }
+        // Alert Check (Per User) - Meter 1 and independent Meter 2
+        await evaluateAndSendLimitAlerts(payload.deviceId, deviceId, payload);
+        if (meter2Payload) {
+          await evaluateAndSendLimitAlerts(meter2Payload.deviceId, deviceId, meter2Payload);
         }
       }
 
@@ -674,8 +758,8 @@ cron.schedule('0 0 * * *', async () => {
         timestamp: { $gte: yesterday, $lt: todayStart } 
       }).sort({ KVAH: -1 });
 
-      if (minRec && maxRec) {
-        let consumedKWh = maxRec.KWH - minRec.KWH;
+      if ((minRec && maxRec) || (isMeter2Id(deviceId) && maxRec)) {
+        let consumedKWh = (minRec && maxRec) ? (maxRec.KWH - minRec.KWH) : 0;
         if (consumedKWh < 0) consumedKWh = maxRec.KWH; // Handle reset
 
         let consumedKVAh = 0;
@@ -857,7 +941,8 @@ app.get('/api/status', async (req, res) => {
         }
       }
 
-      const existingCaps = await CapacitorState.find({ deviceId: devId });
+      const baseDevId = getBaseDeviceId(devId);
+      const existingCaps = await CapacitorState.find({ deviceId: baseDevId });
       const capsMap = {};
       for (const doc of existingCaps) {
         capsMap[doc.capacitorKey] = {
@@ -866,9 +951,14 @@ app.get('/api/status', async (req, res) => {
         };
       }
       latest.capacitors = capsMap;
-      const deviceDoc = await Device.findOne({ deviceId: devId });
+      const deviceDoc = await Device.findOne({ deviceId: baseDevId });
       latest.capacitorCount = deviceDoc ? (deviceDoc.capacitorCount || 10) : 10;
       latest.deviceType = deviceDoc ? (deviceDoc.deviceType || 'EMS') : 'EMS';
+      latest.parentDeviceId = baseDevId;
+      latest.meterId = isMeter2Id(devId) ? 2 : (latest.meterId || 1);
+      latest.hasMeter2 = isMeter2Id(devId)
+        ? true
+        : Boolean(latest.hasMeter2 || deviceStatuses.has(getMeter2DeviceId(baseDevId)) || await MeterData.exists({ deviceId: getMeter2DeviceId(baseDevId) }));
     }
 
     res.json(latest);

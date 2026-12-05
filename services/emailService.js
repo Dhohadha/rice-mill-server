@@ -4,6 +4,7 @@ const path = require('path');
 const UserSettings = require('../models/UserSettings');
 const User = require('../models/User');
 const DailyUsage = require('../models/DailyUsage');
+const MeterData = require('../models/MeterData');
 const reportService = require('./reportService');
 
 /**
@@ -60,11 +61,21 @@ async function processDailyEmailExport(userEmail, date, forceSend = false) {
     ? settings.reportEmail.trim() 
     : userEmail;
 
-  // Fetch user's assigned devices
+  // Fetch user's assigned devices and expand any dual-meter devices (*__M2)
   const user = await User.findOne({ email: userEmail });
-  const deviceIds = (user && user.assignedDevices && user.assignedDevices.length > 0)
+  const baseDeviceIds = (user && user.assignedDevices && user.assignedDevices.length > 0)
     ? user.assignedDevices
     : ['RICE_MILL_001', 'APFC_001', 'EMS_002'];
+
+  const deviceIds = [];
+  for (const id of baseDeviceIds) {
+    deviceIds.push(id);
+    const m2Id = `${id}__M2`;
+    const hasM2 = await DailyUsage.exists({ deviceId: m2Id, date }) || await MeterData.exists({ deviceId: m2Id });
+    if (hasM2) {
+      deviceIds.push(m2Id);
+    }
+  }
 
   const dateStr = date.toISOString().split('T')[0];
   console.log(`📊 Generating Collective Multi-Device Excel report with visual graphs for ${userEmail} (${deviceIds.length} devices) on ${dateStr}...`);

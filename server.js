@@ -1264,26 +1264,29 @@ app.get('/api/daily-usage', async (req, res) => {
 
 // Helper to calculate live today usage in IST
 async function calculateTodayConsumption(deviceId) {
-  const todayStart = getISTMidnight(new Date());
+  const now = new Date();
+  const todayStart = getISTMidnight(now);
 
-  // 1. Get the current latest reading
-  const currentNow = await MeterData.findOne({ deviceId }).sort({ timestamp: -1 }).lean();
+  // 1. Get the current latest valid reading (never pick future-dated corrupted records)
+  const currentNow = await MeterData.findOne({ deviceId, timestamp: { $lte: now }, KWH: { $gt: 0 } })
+    .sort({ timestamp: -1 })
+    .lean();
   if (!currentNow || !currentNow.KWH) {
     return 0;
   }
 
   // 2. Get the baseline (last reading BEFORE today in IST with a valid KWH > 0)
-  let baseline = await MeterData.findOne({ 
-    deviceId, 
+  let baseline = await MeterData.findOne({
+    deviceId,
     timestamp: { $lt: todayStart },
     KWH: { $gt: 0 }
   }).sort({ timestamp: -1 }).lean();
 
   // 3. Fallback: Earliest record from today (IST) with a valid KWH > 0
   if (!baseline) {
-    baseline = await MeterData.findOne({ 
-      deviceId, 
-      timestamp: { $gte: todayStart },
+    baseline = await MeterData.findOne({
+      deviceId,
+      timestamp: { $gte: todayStart, $lte: now },
       KWH: { $gt: 0 }
     }).sort({ timestamp: 1 }).lean();
   }
@@ -1292,36 +1295,47 @@ async function calculateTodayConsumption(deviceId) {
   if (baseline && baseline.KWH && currentNow && currentNow.KWH) {
     if (currentNow.KWH >= baseline.KWH) {
       todayConsumption = currentNow.KWH - baseline.KWH;
-    } else {
-      // Rollover: Meter reset or wrapped around
+    } else if (currentNow.KWH < baseline.KWH * 0.5) {
+      // Genuine meter reset / rollover near 0
       todayConsumption = currentNow.KWH;
+    } else {
+      // Slight out-of-order / jitter between readings: use max today reading minus baseline
+      const maxToday = await MeterData.findOne({
+        deviceId,
+        timestamp: { $gte: todayStart, $lte: now },
+        KWH: { $gt: 0 }
+      }).sort({ KWH: -1 }).lean();
+      todayConsumption = (maxToday && maxToday.KWH > baseline.KWH)
+        ? (maxToday.KWH - baseline.KWH)
+        : 0;
     }
-  } else {
-    todayConsumption = 0;
   }
-  
+
   return todayConsumption;
 }
 
 // Helper to calculate live today KVA consumption in IST
 async function calculateTodayKvaConsumption(deviceId) {
-  const todayStart = getISTMidnight(new Date());
+  const now = new Date();
+  const todayStart = getISTMidnight(now);
 
-  const currentNow = await MeterData.findOne({ deviceId }).sort({ timestamp: -1 }).lean();
+  const currentNow = await MeterData.findOne({ deviceId, timestamp: { $lte: now }, KVAH: { $gt: 0 } })
+    .sort({ timestamp: -1 })
+    .lean();
   if (!currentNow || !currentNow.KVAH) {
     return 0;
   }
 
-  let baseline = await MeterData.findOne({ 
-    deviceId, 
+  let baseline = await MeterData.findOne({
+    deviceId,
     timestamp: { $lt: todayStart },
     KVAH: { $gt: 0 }
   }).sort({ timestamp: -1 }).lean();
 
   if (!baseline) {
-    baseline = await MeterData.findOne({ 
-      deviceId, 
-      timestamp: { $gte: todayStart },
+    baseline = await MeterData.findOne({
+      deviceId,
+      timestamp: { $gte: todayStart, $lte: now },
       KVAH: { $gt: 0 }
     }).sort({ timestamp: 1 }).lean();
   }
@@ -1330,14 +1344,21 @@ async function calculateTodayKvaConsumption(deviceId) {
   if (baseline && baseline.KVAH && currentNow && currentNow.KVAH) {
     if (currentNow.KVAH >= baseline.KVAH) {
       todayConsumption = currentNow.KVAH - baseline.KVAH;
-    } else {
-      // Rollover: Meter reset or wrapped around
+    } else if (currentNow.KVAH < baseline.KVAH * 0.5) {
+      // Genuine meter reset / rollover near 0
       todayConsumption = currentNow.KVAH;
+    } else {
+      const maxToday = await MeterData.findOne({
+        deviceId,
+        timestamp: { $gte: todayStart, $lte: now },
+        KVAH: { $gt: 0 }
+      }).sort({ KVAH: -1 }).lean();
+      todayConsumption = (maxToday && maxToday.KVAH > baseline.KVAH)
+        ? (maxToday.KVAH - baseline.KVAH)
+        : 0;
     }
-  } else {
-    todayConsumption = 0;
   }
-  
+
   return todayConsumption;
 }
 

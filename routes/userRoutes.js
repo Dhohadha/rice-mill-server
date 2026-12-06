@@ -7,6 +7,38 @@ const MeterData = require('../models/MeterData');
 const admin = require('firebase-admin');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 
+function toPlainMeterNames(raw) {
+  if (!raw) return {};
+  if (raw instanceof Map) return Object.fromEntries(raw.entries());
+  if (typeof raw === 'object') return { ...raw };
+  return {};
+}
+
+async function buildEnrichedUserObj(user) {
+  const userObj = user.toObject({ flattenMaps: true });
+  userObj.meterNames = toPlainMeterNames(userObj.meterNames);
+
+  if (user.isSharedUser && user.mainUserEmail) {
+    const mainUser = await User.findOne({ email: user.mainUserEmail.toLowerCase() });
+    if (mainUser) {
+      userObj.millName = mainUser.millName;
+      const mainObj = mainUser.toObject({ flattenMaps: true });
+      userObj.meterNames = toPlainMeterNames(mainObj.meterNames);
+    }
+  }
+
+  const dualMeterDevices = [];
+  for (const dId of (userObj.assignedDevices || [])) {
+    const trimmed = String(dId || '').trim();
+    if (!trimmed) continue;
+    if (await MeterData.exists({ deviceId: `${trimmed}__M2` })) {
+      dualMeterDevices.push(trimmed);
+    }
+  }
+  userObj.dualMeterDevices = dualMeterDevices;
+  return userObj;
+}
+
 // Register or get user profile (called after Firebase login)
 router.post('/sync', verifyToken, async (req, res) => {
   try {
@@ -61,32 +93,15 @@ router.post('/sync', verifyToken, async (req, res) => {
       await user.save();
     }
     
-    let userObj = user.toObject();
-    if (user.isSharedUser && user.mainUserEmail) {
-      const mainUser = await User.findOne({ email: user.mainUserEmail.toLowerCase() });
-      if (mainUser) {
-        userObj.millName = mainUser.millName;
-      }
-    } else if ((!user.millName || user.millName.trim().isEmpty) && user.assignedDevices && user.assignedDevices.length > 0) {
+    if (!user.isSharedUser && (!user.millName || user.millName.trim().length === 0) && user.assignedDevices && user.assignedDevices.length > 0) {
       const dev = await Device.findOne({ deviceId: user.assignedDevices[0] });
       if (dev && dev.deviceName) {
         user.millName = dev.deviceName;
         await user.save();
-        userObj.millName = dev.deviceName;
       }
     }
 
-    // Detect which assigned devices have Meter 2 telemetry recorded
-    const dualMeterDevices = [];
-    for (const dId of (userObj.assignedDevices || [])) {
-      const trimmed = String(dId || '').trim();
-      if (!trimmed) continue;
-      if (await MeterData.exists({ deviceId: `${trimmed}__M2` })) {
-        dualMeterDevices.push(trimmed);
-      }
-    }
-    userObj.dualMeterDevices = dualMeterDevices;
-
+    const userObj = await buildEnrichedUserObj(user);
     res.json({ ...userObj, isRegistered: true });
   } catch (err) {
     console.error('Error syncing user:', err);
@@ -125,17 +140,56 @@ router.put('/profile/update', verifyToken, async (req, res) => {
 
     await user.save();
     
-    // Return updated hierarchical profile
-    let userObj = user.toObject();
-    if (user.isSharedUser && user.mainUserEmail) {
-      const mainUser = await User.findOne({ email: user.mainUserEmail.toLowerCase() });
-      if (mainUser) {
-        userObj.millName = mainUser.millName;
-      }
-    }
+    const userObj = await buildEnrichedUserObj(user);
     res.json({ message: 'Profile updated successfully', user: userObj });
   } catch (err) {
     console.error('Error updating profile:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Authenticated Route: Set or rename custom names for meters (e.g., Meter 1 / Meter 2)
+router.put('/meter-names', verifyToken, async (req, res) => {
+  try {
+    const user = await User.findOne({
+      $or: [
+        { uid: req.user.uid },
+        { email: req.user.email ? req.user.email.toLowerCase() : '' }
+      ]
+    });
+    if (!user) return res.status(404).json({ message: 'User not found' });
+    if (user.isSharedUser || user.role === 'Guest') {
+      return res.status(403).json({ error: 'Only device owners can rename meters' });
+    }
+
+    const { meterId, name } = req.body;
+    if (!meterId || typeof meterId !== 'string') {
+      return res.status(400).json({ error: 'meterId is required' });
+    }
+
+    const trimmedId = meterId.trim();
+    const baseId = trimmedId.endsWith('__M2') ? trimmedId.slice(0, -4) : trimmedId;
+    const assigned = (user.assignedDevices || []).map(d => String(d).trim());
+    if (!assigned.includes(baseId)) {
+      return res.status(403).json({ error: 'Unauthorized device' });
+    }
+
+    if (!user.meterNames) {
+      user.meterNames = new Map();
+    }
+    const trimmedName = typeof name === 'string' ? name.trim() : '';
+    if (trimmedName) {
+      user.meterNames.set(trimmedId, trimmedName);
+    } else {
+      user.meterNames.delete(trimmedId);
+    }
+    user.markModified('meterNames');
+    await user.save();
+
+    const userObj = await buildEnrichedUserObj(user);
+    res.json({ message: 'Meter name updated successfully', user: userObj });
+  } catch (err) {
+    console.error('Error updating meter name:', err);
     res.status(500).json({ error: err.message });
   }
 });

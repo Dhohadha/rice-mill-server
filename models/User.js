@@ -9,6 +9,7 @@ const userSchema = new mongoose.Schema({
   fcmToken: { type: String },
   assignedDevices: [{ type: String }], // Array of MAC addresses/Device IDs
   millName: { type: String, default: '' },
+  meterNames: { type: Map, of: String, default: {} },
   isSharedUser: { type: Boolean, default: false },
   mainUserEmail: { type: String }, // Who gave them access
   sharedWith: [{ type: String }], // Emails of people they shared with

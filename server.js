@@ -1523,6 +1523,13 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
         if (record) {
           kwh = record.totalKWh || 0;
           kvah = record.totalKVAh || 0;
+          if (!kvah) {
+            const fallback = await calculateHistoricalDayStats(deviceId, targetDate);
+            if (fallback && fallback.totalKVAh > 0) {
+              kvah = fallback.totalKVAh;
+              await DailyUsage.updateOne({ _id: record._id }, { $set: { totalKVAh: kvah } });
+            }
+          }
         } else {
           // Fallback: If summary is missing but data is recent (within 2 days), calculate it
           const fallback = await calculateHistoricalDayStats(deviceId, targetDate);
@@ -1531,8 +1538,8 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
         }
       }
 
-      // Only include day if data was recorded (kvah/kwh > 0) OR if it's Today (i === 0)
-      if (kvah > 0 || kwh > 0 || i === 0) {
+      // Only include day if data was recorded (kvah > 0) OR if it's Today (i === 0)
+      if (kvah > 0 || i === 0) {
         results.push({
           label: istDayName || dayNames[targetDate.getDay()],
           fullDate: targetDate,
@@ -1876,10 +1883,12 @@ app.get('/api/analysis/monthly-usage', async (req, res) => {
       avgPF: d.avgPF || 0
     }));
 
-    // Add current month's live data
+    // Add current month's live data (using IST calendar year/month)
     const now = new Date();
-    const currentYear = now.getFullYear();
-    const currentMonth = now.getMonth() + 1;
+    const istDateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const [istYearStr, istMonthStr] = istDateStr.split('-');
+    const currentYear = parseInt(istYearStr, 10);
+    const currentMonth = parseInt(istMonthStr, 10);
 
     let currentMonthEntry = formattedData.find(d => d.year === currentYear && d.month === currentMonth);
     const liveKwhToday = await calculateTodayConsumption(deviceId);

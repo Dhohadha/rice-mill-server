@@ -7,6 +7,10 @@ const notificationSchema = new mongoose.Schema({
   message: { type: String, required: true },
   type: { type: String, enum: ['CMD', 'POWER', 'PF', 'INFO', 'TEST', 'POWER_OFF', 'TRIP'], default: 'INFO' },
   timestamp: { type: Date, default: Date.now },
+  startTime: { type: Date },
+  endTime: { type: Date, default: null },
+  durationSeconds: { type: Number, default: null },
+  isActive: { type: Boolean, default: false },
   read: { type: Boolean, default: false }
 });
 

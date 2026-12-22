@@ -231,7 +231,7 @@ async function initDeviceStatuses() {
 }
 
 // Background Monitor: Detect silent offline (power cut where device sends nothing)
-setInterval(() => {
+setInterval(async () => {
   const now = Date.now();
   for (const [deviceId, lastOnline] of lastOnlineTimes.entries()) {
     if (now - lastOnline.getTime() > 45000) {
@@ -239,7 +239,8 @@ setInterval(() => {
         deviceStatuses.set(deviceId, 'offline');
         offlineSinceTimes.set(deviceId, lastOnline);
         console.log(`📡 [STATUS] Device ${deviceId} silently went OFFLINE (Power lost at ${lastOnline.toISOString()}, IST: ${formatISTDateTime(lastOnline)})`);
-        
+        await closeActiveBreachesForDevice(deviceId, lastOnline);
+
         io.to(deviceId).emit('meterData', {
           deviceId,
           status: 'offline',
@@ -254,13 +255,72 @@ setInterval(() => {
 // Consecutive breach counters to prevent transient spikes
 // Key structure: `${userEmail}_${deviceId}_${alertType}`
 const consecutiveBreachCounts = {};
+const breachCandidateStartTimes = new Map();
+const activeBreachSessions = new Map(); // key -> { notificationId, startTime }
+
+function formatBreachDuration(durationSeconds) {
+  const secs = Math.max(0, Math.round(durationSeconds));
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const remSecs = secs % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${remSecs}s`;
+  if (mins > 0) return `${mins}m ${remSecs}s`;
+  return `${remSecs}s`;
+}
+
+async function closeActiveBreachesForDevice(targetDeviceId, stopTime) {
+  const normalizedTarget = String(targetDeviceId);
+  const end = stopTime instanceof Date && !Number.isNaN(stopTime.getTime()) ? stopTime : new Date();
+
+  for (const [key, session] of Array.from(activeBreachSessions.entries())) {
+    if (key.includes(`_${normalizedTarget}_`)) {
+      const durationSeconds = Math.max(0, Math.round((end.getTime() - session.startTime.getTime()) / 1000));
+      try {
+        await Notification.findByIdAndUpdate(session.notificationId, {
+          $set: { endTime: end, durationSeconds, isActive: false }
+        });
+      } catch (e) {
+        console.error('⚠️ Error closing breach session:', e.message);
+      }
+      activeBreachSessions.delete(key);
+    }
+  }
+
+  for (const key of Array.from(breachCandidateStartTimes.keys())) {
+    if (key.includes(`_${normalizedTarget}_`)) {
+      breachCandidateStartTimes.delete(key);
+    }
+  }
+
+  // Also close any leftover active DB breach records from before a server restart
+  try {
+    const staleOpen = await Notification.find({
+      deviceId: normalizedTarget,
+      type: { $in: ['CMD', 'POWER', 'PF'] },
+      isActive: true
+    }).lean();
+    for (const doc of staleOpen) {
+      const start = new Date(doc.startTime || doc.timestamp || end);
+      const durationSeconds = Math.max(0, Math.round((end.getTime() - start.getTime()) / 1000));
+      await Notification.findByIdAndUpdate(doc._id, {
+        $set: { endTime: end, durationSeconds, isActive: false }
+      });
+    }
+  } catch (e) {
+    console.error('⚠️ Error closing stale DB breaches:', e.message);
+  }
+}
 
 async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPayload) {
   const User = require('./models/User');
   const usersWithAccess = await User.find({ assignedDevices: baseDeviceId });
   const displayLabel = getDisplayDeviceLabel(targetDeviceId);
+  const eventTime = targetPayload.timestamp instanceof Date && !Number.isNaN(targetPayload.timestamp.getTime())
+    ? targetPayload.timestamp
+    : new Date();
 
   for (const user of usersWithAccess) {
+    const normalizedEmail = user.email.toLowerCase();
     let settings = await UserSettings.findOne({ userEmail: user.email });
     if (!settings) {
       settings = new UserSettings({ userEmail: user.email });
@@ -295,24 +355,60 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
     const alerts = [];
 
     for (const alertCheck of alertsToCheck) {
-      const key = `${user.email}_${targetDeviceId}_${alertCheck.type}`;
+      const key = `${normalizedEmail}_${targetDeviceId}_${alertCheck.type}`;
 
       if (alertCheck.isBreached) {
+        if (!breachCandidateStartTimes.has(key)) {
+          breachCandidateStartTimes.set(key, eventTime);
+        }
         consecutiveBreachCounts[key] = (consecutiveBreachCounts[key] || 0) + 1;
 
-        // Trigger alert on exactly the 7th consecutive breach and reset counter
+        // Trigger alert once threshold persists for 7 consecutive readings and no open breach session exists
         if (consecutiveBreachCounts[key] === 7) {
-          alerts.push({ type: alertCheck.type, msg: alertCheck.msg });
+          if (!activeBreachSessions.has(key)) {
+            const breachStart = breachCandidateStartTimes.get(key) || eventTime;
+            alerts.push({ type: alertCheck.type, msg: alertCheck.msg, key, startTime: breachStart });
+          }
           consecutiveBreachCounts[key] = 0;
         }
-      } else if (consecutiveBreachCounts[key] > 0) {
+      } else {
         consecutiveBreachCounts[key] = 0;
+        breachCandidateStartTimes.delete(key);
+
+        if (activeBreachSessions.has(key)) {
+          const session = activeBreachSessions.get(key);
+          const durationSeconds = Math.max(0, Math.round((eventTime.getTime() - session.startTime.getTime()) / 1000));
+          await Notification.findByIdAndUpdate(session.notificationId, {
+            $set: {
+              endTime: eventTime,
+              durationSeconds,
+              isActive: false
+            }
+          });
+          activeBreachSessions.delete(key);
+          console.log(`✅ [Breach Stopped] ${key} duration=${formatBreachDuration(durationSeconds)}`);
+        } else {
+          // Close any lingering active notification from before a server restart
+          const lingering = await Notification.findOne({
+            deviceId: targetDeviceId,
+            type: alertCheck.type,
+            userEmail: { $in: [user.email, normalizedEmail] },
+            isActive: true
+          }).sort({ timestamp: -1 });
+          if (lingering) {
+            const start = new Date(lingering.startTime || lingering.timestamp || eventTime);
+            const durationSeconds = Math.max(0, Math.round((eventTime.getTime() - start.getTime()) / 1000));
+            lingering.endTime = eventTime;
+            lingering.durationSeconds = durationSeconds;
+            lingering.isActive = false;
+            await lingering.save();
+          }
+        }
       }
     }
 
     for (const alert of alerts) {
-      const normalizedEmail = user.email.toLowerCase();
-      // Prevent spamming the same user with the same alert type on the same meter within 5 minutes
+      // Prevent creating duplicate breach rows if a recent identical alert exists within 5 minutes
       const recentAlert = await Notification.findOne({
         deviceId: targetDeviceId,
         type: alert.type,
@@ -321,13 +417,23 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
       });
 
       if (!recentAlert) {
-        await new Notification({
+        const savedNotif = await new Notification({
           deviceId: targetDeviceId,
           title: 'Limit Exceeded',
           message: alert.msg,
           type: alert.type,
-          userEmail: normalizedEmail
+          userEmail: normalizedEmail,
+          timestamp: alert.startTime,
+          startTime: alert.startTime,
+          endTime: null,
+          durationSeconds: null,
+          isActive: true
         }).save();
+
+        activeBreachSessions.set(alert.key, {
+          notificationId: savedNotif._id,
+          startTime: alert.startTime
+        });
 
         // Send FCM push notifications to THIS user specifically
         try {
@@ -338,7 +444,7 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
             const fcmMessage = {
               data: {
                 title: `⚠️ Alert: ${displayLabel}`,
-                body: alert.msg,
+                body: `${alert.msg} (Started: ${formatISTDateTime(alert.startTime)})`,
                 alertId: alert.type === 'PF' ? 'PF' : `ALERT_${Date.now()}`,
                 deviceId: targetDeviceId,
               },
@@ -619,20 +725,22 @@ mqttClient.on('message', async (topic, message) => {
           deviceStatuses.set(meter2DeviceId, 'offline');
         }
 
-        const kw2Raw = (payload.TotalKW1 != null && Number(payload.TotalKW1) !== 0)
+        // Meter 2 reports TotalKW1 / TotalKVA1 / TotalWh1 / TotalVAh1 directly in kW / kVA / kWh / kVAh (no /1000 needed).
+        // Fall back to TotalWatts1 / 1000 or TotalVA1 / 1000 only if TotalKW1 / TotalKVA1 is absent or 0 while Watts/VA > 0.
+        const kw2 = (payload.TotalKW1 != null && (Number(payload.TotalKW1) !== 0 || payload.TotalWatts1 == null || Number(payload.TotalWatts1) === 0))
           ? Number(payload.TotalKW1)
-          : (payload.TotalWatts1 != null ? Number(payload.TotalWatts1) : Number(payload.TotalKW1 ?? 0));
-        const kva2Raw = (payload.TotalKVA1 != null && Number(payload.TotalKVA1) !== 0)
+          : (Number(payload.TotalWatts1 ?? 0) / 1000);
+        const kva2 = (payload.TotalKVA1 != null && (Number(payload.TotalKVA1) !== 0 || payload.TotalVA1 == null || Number(payload.TotalVA1) === 0))
           ? Number(payload.TotalKVA1)
-          : (payload.TotalVA1 != null ? Number(payload.TotalVA1) : Number(payload.TotalKVA1 ?? 0));
+          : (Number(payload.TotalVA1 ?? 0) / 1000);
 
         meter2Payload = {
           deviceId: meter2DeviceId,
           parentDeviceId: deviceId,
           meterId: 2,
           hasMeter2: true,
-          KW: kw2Raw / 1000,
-          KVA: kva2Raw / 1000,
+          KW: kw2,
+          KVA: kva2,
           PF: payload.TotalPF1 != null ? Number(payload.TotalPF1) : 0,
           KWH: payload.TotalWh1 != null ? Number(payload.TotalWh1) : 0,
           KVAH: payload.TotalVAh1 != null ? Number(payload.TotalVAh1) : 0,
@@ -733,6 +841,11 @@ mqttClient.on('message', async (topic, message) => {
         await evaluateAndSendLimitAlerts(payload.deviceId, deviceId, payload);
         if (meter2Payload) {
           await evaluateAndSendLimitAlerts(meter2Payload.deviceId, deviceId, meter2Payload);
+        }
+      } else {
+        await closeActiveBreachesForDevice(payload.deviceId, payload.timestamp);
+        if (meter2Payload) {
+          await closeActiveBreachesForDevice(meter2Payload.deviceId, meter2Payload.timestamp);
         }
       }
 
@@ -1013,8 +1126,8 @@ app.get('/api/history', async (req, res) => {
     // A day is ~8640 points (might need downsampling, doing simple skip for now)
     
     let chartData = data;
-    if (range !== 'hour' && data.length > 200) {
-      const step = Math.floor(data.length / 200);
+    if (range !== 'hour' && data.length > 720) {
+      const step = Math.floor(data.length / 720);
       chartData = data.filter((_, i) => i % step === 0 || i === data.length - 1);
     }
 
@@ -1399,27 +1512,32 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
       }).format(targetDate);
 
       let kwh = 0;
+      let kvah = 0;
       if (i === 0) {
         // Today is live
         kwh = await calculateTodayConsumption(deviceId);
+        kvah = await calculateTodayKvaConsumption(deviceId);
       } else {
         // Historical
         const record = await DailyUsage.findOne({ deviceId, date: targetDate });
         if (record) {
-          kwh = record.totalKWh;
+          kwh = record.totalKWh || 0;
+          kvah = record.totalKVAh || 0;
         } else {
           // Fallback: If summary is missing but data is recent (within 2 days), calculate it
           const fallback = await calculateHistoricalDayStats(deviceId, targetDate);
-          kwh = fallback ? fallback.totalKWh : 0;
+          kwh = fallback ? (fallback.totalKWh || 0) : 0;
+          kvah = fallback ? (fallback.totalKVAh || 0) : 0;
         }
       }
 
-      // Only include day if data was recorded (kwh > 0) OR if it's Today (i === 0)
-      if (kwh > 0 || i === 0) {
+      // Only include day if data was recorded (kvah/kwh > 0) OR if it's Today (i === 0)
+      if (kvah > 0 || kwh > 0 || i === 0) {
         results.push({
           label: istDayName || dayNames[targetDate.getDay()],
           fullDate: targetDate,
-          kwh: kwh
+          kwh: kwh,
+          kvah: kvah
         });
       }
     }
@@ -1556,6 +1674,7 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
     const todayStart = getISTMidnight(new Date());
 
     let totalConsumed = 0;
+    let totalConsumedKVAh = 0;
     
     let globalMaxKVA = 0;
     let globalMaxKVATime = null;
@@ -1575,6 +1694,7 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
       const summaries = await DailyUsage.find({ deviceId: dId, date: { $gte: start, $lt: todayStart } }).lean();
       for (const s of summaries) {
         totalConsumed += (s.totalKWh || 0);
+        totalConsumedKVAh += (s.totalKVAh || 0);
 
         // Max KVA
         if ((s.maxKVA || 0) > globalMaxKVA) {
@@ -1604,6 +1724,7 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
       
       // Live Today
       totalConsumed += await calculateTodayConsumption(dId);
+      totalConsumedKVAh += await calculateTodayKvaConsumption(dId);
       const liveData = await MeterData.aggregate([
         { $match: { deviceId: dId, timestamp: { $gte: todayStart } } },
         { $group: { 
@@ -1654,6 +1775,7 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
 
     res.json({
       totalConsumedKWh: totalConsumed,
+      totalConsumedKVAh: totalConsumedKVAh,
       avgPF: pfCount > 0 ? globalAvgPF / pfCount : 0,
       kva: { 
         max: globalMaxKVA, 

@@ -43,6 +43,8 @@ const meterDataSchema = new mongoose.Schema({
   timestamp: { type: Date, default: Date.now }
 });
 
+// Compound index for fast per-device time queries & latest status lookup
+meterDataSchema.index({ deviceId: 1, timestamp: -1 });
 // TTL Index to delete data older than 24 hours
 meterDataSchema.index({ timestamp: 1 }, { expireAfterSeconds: 86400 });
 

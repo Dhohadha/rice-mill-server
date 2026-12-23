@@ -14,7 +14,7 @@ const verifyToken = async (req, res, next) => {
     req.user = decodedToken; // contains uid, email, etc.
 
     // Fetch full user from DB if needed
-    const dbUser = await User.findOne({ uid: decodedToken.uid });
+    const dbUser = await User.findOne({ uid: decodedToken.uid }).lean();
     if (dbUser) {
       req.dbUser = dbUser;
     }

@@ -14,4 +14,7 @@ const notificationSchema = new mongoose.Schema({
   read: { type: Boolean, default: false }
 });
 
+notificationSchema.index({ userEmail: 1, timestamp: -1 });
+notificationSchema.index({ deviceId: 1, type: 1, userEmail: 1, isActive: 1 });
+
 module.exports = mongoose.model('Notification', notificationSchema);

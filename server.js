@@ -1,4 +1,5 @@
 require('dotenv').config();
+const zlib = require('zlib');
 const express = require('express');
 const mongoose = require('mongoose');
 const mqtt = require('mqtt');
@@ -6,6 +7,13 @@ const cors = require('cors');
 const cron = require('node-cron');
 const http = require('http');
 const { Server } = require('socket.io');
+
+process.on('unhandledRejection', (reason) => {
+  console.error('⚠️ Unhandled Rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('🔥 Uncaught Exception:', err);
+});
 
 const MeterData = require('./models/MeterData');
 const DailyUsage = require('./models/DailyUsage');
@@ -85,6 +93,64 @@ const io = new Server(server, {
 app.use(cors());
 app.use(express.json());
 
+// Lightweight zero-dependency gzip compression for JSON payloads > 1 KB
+app.use((req, res, next) => {
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    const accept = req.headers['accept-encoding'] || '';
+    if (!accept.includes('gzip') || body === undefined) {
+      return origJson(body);
+    }
+    try {
+      const jsonStr = JSON.stringify(body);
+      if (jsonStr.length < 1024) {
+        return origJson(body);
+      }
+      zlib.gzip(jsonStr, (err, compressed) => {
+        if (err || res.headersSent) {
+          return origJson(body);
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.send(compressed);
+      });
+    } catch (_) {
+      return origJson(body);
+    }
+  };
+  next();
+});
+
+// Bounded in-memory response micro-cache + in-flight deduplication for heavy endpoints
+const responseCache = new Map();
+const inFlightCache = new Map();
+async function getCached(key, ttlMs, loader) {
+  const now = Date.now();
+  const cached = responseCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+  if (inFlightCache.has(key)) {
+    return inFlightCache.get(key);
+  }
+  const promise = (async () => {
+    try {
+      const value = await loader();
+      if (responseCache.size >= 250) {
+        const oldestKey = responseCache.keys().next().value;
+        if (oldestKey !== undefined) responseCache.delete(oldestKey);
+      }
+      responseCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+      return value;
+    } finally {
+      inFlightCache.delete(key);
+    }
+  })();
+  inFlightCache.set(key, promise);
+  return promise;
+}
+
 // Mount Routes
 app.use('/api/users', userRoutes);
 app.use('/api/email-reports', emailReportRoutes);
@@ -110,7 +176,11 @@ io.on('connection', (socket) => {
 // MongoDB Connection
 // Defaulting to a local MongoDB instance for development
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/ricemill';
-mongoose.connect(process.env.MONGODB_URI || MONGO_URI)
+mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
+  maxPoolSize: 10,
+  minPoolSize: 1,
+  serverSelectionTimeoutMS: 5000
+})
   .then(async () => {
     console.log('MongoDB connected');
     try {
@@ -170,7 +240,14 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI)
 // MQTT Setup
 const MQTT_BROKER = 'mqtt://13.233.76.8:1883';
 const MQTT_TOPICS = ['EMS1/data', 'EMS/+/data', 'APFC1/data', 'APFCtst/data', 'APFC/+/data'];
-const mqttClient = mqtt.connect(MQTT_BROKER);
+const mqttClient = mqtt.connect(MQTT_BROKER, {
+  reconnectPeriod: 5000,
+  keepalive: 60
+});
+
+mqttClient.on('error', (err) => {
+  console.error('❌ MQTT Client Error:', err.message);
+});
 
 mqttClient.on('connect', () => {
   console.log('✅ Connected to MQTT Broker:', MQTT_BROKER);
@@ -180,13 +257,67 @@ mqttClient.on('connect', () => {
   });
 });
 
-// Throttle control for saving data (per device/meter stream)
+// Throttle control & hot-path caches (drastically reduces MongoDB load on t2.small)
 const lastSaveTimes = new Map();
 const SAVE_INTERVAL = 60 * 1000; // 1 minute
 const deviceStatuses = new Map(); // Track online/offline status
 const deviceTrippedStates = new Map(); // Track power-off/trip state: alert ONCE per trip until power recovers
 const lastOnlineTimes = new Map(); // Track last known active online timestamp
 const offlineSinceTimes = new Map(); // Track exact timestamp when power went off / device went offline
+const knownMeter2Devices = new Set(); // Track devices with Meter 2 without repeated DB exists()
+const capacitorStatesCache = new Map(); // deviceId -> { S1: { status, lastChanged }, ... }
+const deviceMetaCache = new Map(); // deviceId -> { data, expiresAt }
+const usersByDeviceCache = new Map(); // baseDeviceId -> { users, expiresAt }
+const userSettingsCache = new Map(); // normalizedEmail -> { settings, expiresAt }
+const checkedStaleRecoveryKeys = new Set(); // Check lingering DB active alerts once per key
+
+async function getDeviceMetaCached(deviceId) {
+  const now = Date.now();
+  const cached = deviceMetaCache.get(deviceId);
+  if (cached && cached.expiresAt > now) return cached.data;
+  const data = await Device.findOne({ deviceId }).select('capacitorCount deviceType').lean();
+  deviceMetaCache.set(deviceId, { data, expiresAt: now + 5 * 60 * 1000 });
+  return data;
+}
+
+async function getCapacitorStatesCached(deviceId) {
+  if (capacitorStatesCache.has(deviceId)) {
+    return capacitorStatesCache.get(deviceId);
+  }
+  const existingCaps = await CapacitorState.find({ deviceId }).select('capacitorKey status lastChanged').lean();
+  const map = {};
+  for (const doc of existingCaps) {
+    map[doc.capacitorKey] = {
+      status: doc.status,
+      lastChanged: doc.lastChanged
+    };
+  }
+  capacitorStatesCache.set(deviceId, map);
+  return map;
+}
+
+async function getUsersWithDeviceCached(baseDeviceId) {
+  const now = Date.now();
+  const cached = usersByDeviceCache.get(baseDeviceId);
+  if (cached && cached.expiresAt > now) return cached.users;
+  const users = await User.find({ assignedDevices: baseDeviceId }).select('email').lean();
+  usersByDeviceCache.set(baseDeviceId, { users, expiresAt: now + 60 * 1000 });
+  return users;
+}
+
+async function getUserSettingsCached(email) {
+  const normalized = email.toLowerCase();
+  const now = Date.now();
+  const cached = userSettingsCache.get(normalized);
+  if (cached && cached.expiresAt > now) return cached.settings;
+  let settings = await UserSettings.findOne({ userEmail: email }).lean();
+  if (!settings) {
+    settings = await new UserSettings({ userEmail: email }).save();
+    settings = settings.toObject();
+  }
+  userSettingsCache.set(normalized, { settings, expiresAt: now + 60 * 1000 });
+  return settings;
+}
 
 const METER2_SUFFIX = '__M2';
 const isMeter2Id = (id) => typeof id === 'string' && id.endsWith(METER2_SUFFIX);
@@ -199,6 +330,10 @@ async function initDeviceStatuses() {
   try {
     const devices = await MeterData.distinct('deviceId');
     for (const dId of devices) {
+      if (isMeter2Id(dId)) {
+        knownMeter2Devices.add(getBaseDeviceId(dId));
+      }
+
       const lastOnlineDoc = await MeterData.findOne({
         deviceId: dId,
         status: { $ne: 'offline' },
@@ -231,24 +366,33 @@ async function initDeviceStatuses() {
 }
 
 // Background Monitor: Detect silent offline (power cut where device sends nothing)
+let isCheckingSilentOffline = false;
 setInterval(async () => {
-  const now = Date.now();
-  for (const [deviceId, lastOnline] of lastOnlineTimes.entries()) {
-    if (now - lastOnline.getTime() > 45000) {
-      if (deviceStatuses.get(deviceId) !== 'offline') {
-        deviceStatuses.set(deviceId, 'offline');
-        offlineSinceTimes.set(deviceId, lastOnline);
-        console.log(`📡 [STATUS] Device ${deviceId} silently went OFFLINE (Power lost at ${lastOnline.toISOString()}, IST: ${formatISTDateTime(lastOnline)})`);
-        await closeActiveBreachesForDevice(deviceId, lastOnline);
+  if (isCheckingSilentOffline) return;
+  isCheckingSilentOffline = true;
+  try {
+    const now = Date.now();
+    for (const [deviceId, lastOnline] of lastOnlineTimes.entries()) {
+      if (now - lastOnline.getTime() > 45000) {
+        if (deviceStatuses.get(deviceId) !== 'offline') {
+          deviceStatuses.set(deviceId, 'offline');
+          offlineSinceTimes.set(deviceId, lastOnline);
+          console.log(`📡 [STATUS] Device ${deviceId} silently went OFFLINE (Power lost at ${lastOnline.toISOString()}, IST: ${formatISTDateTime(lastOnline)})`);
+          await closeActiveBreachesForDevice(deviceId, lastOnline);
 
-        io.to(deviceId).emit('meterData', {
-          deviceId,
-          status: 'offline',
-          timestamp: lastOnline,
-          errorMessage: 'Device Communication Lost / Power Off'
-        });
+          io.to(deviceId).emit('meterData', {
+            deviceId,
+            status: 'offline',
+            timestamp: lastOnline,
+            errorMessage: 'Device Communication Lost / Power Off'
+          });
+        }
       }
     }
+  } catch (err) {
+    console.error('⚠️ Silent offline monitor error:', err.message);
+  } finally {
+    isCheckingSilentOffline = false;
   }
 }, 15000);
 
@@ -312,8 +456,7 @@ async function closeActiveBreachesForDevice(targetDeviceId, stopTime) {
 }
 
 async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPayload) {
-  const User = require('./models/User');
-  const usersWithAccess = await User.find({ assignedDevices: baseDeviceId });
+  const usersWithAccess = await getUsersWithDeviceCached(baseDeviceId);
   const displayLabel = getDisplayDeviceLabel(targetDeviceId);
   const eventTime = targetPayload.timestamp instanceof Date && !Number.isNaN(targetPayload.timestamp.getTime())
     ? targetPayload.timestamp
@@ -321,11 +464,7 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
 
   for (const user of usersWithAccess) {
     const normalizedEmail = user.email.toLowerCase();
-    let settings = await UserSettings.findOne({ userEmail: user.email });
-    if (!settings) {
-      settings = new UserSettings({ userEmail: user.email });
-      await settings.save();
-    }
+    const settings = await getUserSettingsCached(user.email);
 
     const pfVal = targetPayload.PF != null ? Number(targetPayload.PF) : null;
     const pfLimitVal = (settings && settings.pfLimit != null) ? Number(settings.pfLimit) : null;
@@ -387,8 +526,9 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
           });
           activeBreachSessions.delete(key);
           console.log(`✅ [Breach Stopped] ${key} duration=${formatBreachDuration(durationSeconds)}`);
-        } else {
-          // Close any lingering active notification from before a server restart
+        } else if (!checkedStaleRecoveryKeys.has(key)) {
+          checkedStaleRecoveryKeys.add(key);
+          // Close any lingering active notification from before a server restart (checked once per key)
           const lingering = await Notification.findOne({
             deviceId: targetDeviceId,
             type: alertCheck.type,
@@ -579,8 +719,11 @@ mqttClient.on('message', async (topic, message) => {
         payload.TotalWh1 !== undefined ||
         payload.TotalVAh1 !== undefined
       );
+      if (hasMeter2InPayload) {
+        knownMeter2Devices.add(deviceId);
+      }
       const meter2DeviceId = getMeter2DeviceId(deviceId);
-      const hasKnownMeter2 = hasMeter2InPayload || deviceStatuses.has(meter2DeviceId) || await MeterData.exists({ deviceId: meter2DeviceId });
+      const hasKnownMeter2 = hasMeter2InPayload || knownMeter2Devices.has(deviceId) || deviceStatuses.has(meter2DeviceId);
 
       // Map incoming fields to schema fields (New Format Support - Meter 1)
       if (payload.MeterID !== undefined) {
@@ -636,50 +779,46 @@ mqttClient.on('message', async (topic, message) => {
         payload.Freq = payload.F;
       }
 
-      // Process Capacitor Statuses (S1 through S12)
+      // Process Capacitor Statuses (S1 through S12) using in-memory cache; write to DB only on actual state toggle
       const capacitorKeys = ['S1','S2','S3','S4','S5','S6','S7','S8','S9','S10','S11','S12'];
       const hasCapacitorsInPayload = capacitorKeys.some(k => payload[k] !== undefined);
+      const cachedCaps = await getCapacitorStatesCached(deviceId);
       let currentCapacitorStatesMap = {};
 
       if (hasCapacitorsInPayload) {
         for (const key of capacitorKeys) {
           if (payload[key] !== undefined) {
             const boolStatus = Boolean(payload[key]);
-            let capDoc = await CapacitorState.findOne({ deviceId, capacitorKey: key });
-            if (!capDoc) {
-              capDoc = new CapacitorState({
-                deviceId,
-                capacitorKey: key,
-                status: boolStatus,
-                lastChanged: incomingTimestamp,
-                history: [{ status: boolStatus, timestamp: incomingTimestamp }]
-              });
-              await capDoc.save();
-            } else if (capDoc.status !== boolStatus) {
-              capDoc.status = boolStatus;
-              capDoc.lastChanged = incomingTimestamp;
-              capDoc.history.push({ status: boolStatus, timestamp: incomingTimestamp });
-              await capDoc.save();
-              console.log(`🔌 [Capacitor Changed] ${deviceId} ${key} -> ${boolStatus} at ${incomingTimestamp.toISOString()}`);
+            const existingEntry = cachedCaps[key];
+
+            if (!existingEntry || existingEntry.status !== boolStatus) {
+              await CapacitorState.findOneAndUpdate(
+                { deviceId, capacitorKey: key },
+                {
+                  $set: { status: boolStatus, lastChanged: incomingTimestamp },
+                  $push: {
+                    history: {
+                      $each: [{ status: boolStatus, timestamp: incomingTimestamp }],
+                      $slice: -200
+                    }
+                  }
+                },
+                { upsert: true }
+              );
+              cachedCaps[key] = { status: boolStatus, lastChanged: incomingTimestamp };
+              if (existingEntry) {
+                console.log(`🔌 [Capacitor Changed] ${deviceId} ${key} -> ${boolStatus} at ${incomingTimestamp.toISOString()}`);
+              }
             }
 
-            currentCapacitorStatesMap[key] = {
-              status: capDoc.status,
-              lastChanged: capDoc.lastChanged
-            };
+            currentCapacitorStatesMap[key] = cachedCaps[key];
           }
         }
       } else {
-        const existingCaps = await CapacitorState.find({ deviceId });
-        for (const doc of existingCaps) {
-          currentCapacitorStatesMap[doc.capacitorKey] = {
-            status: doc.status,
-            lastChanged: doc.lastChanged
-          };
-        }
+        currentCapacitorStatesMap = { ...cachedCaps };
       }
 
-      const deviceDoc = await Device.findOne({ deviceId });
+      const deviceDoc = await getDeviceMetaCached(deviceId);
       const capacitorCount = deviceDoc ? (deviceDoc.capacitorCount || 10) : 10;
       const deviceType = deviceDoc ? (deviceDoc.deviceType || 'EMS') : 'EMS';
 
@@ -954,8 +1093,7 @@ cron.schedule('0 0 * * *', async () => {
     // 4. Cleanup: Delete data older than 2 days
     const cleanupDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
     const resultMeter = await MeterData.deleteMany({ timestamp: { $lt: cleanupDate } });
-    const resultCond = await CondensedData.deleteMany({ timestamp: { $lt: cleanupDate } });
-    console.log(`🧹 Cleanup: Removed ${resultMeter.deletedCount} MeterData and ${resultCond.deletedCount} CondensedData records.`);
+    console.log(`🧹 Cleanup: Removed ${resultMeter.deletedCount} MeterData records.`);
 
   } catch (err) {
     console.error('Error in cron job:', err);
@@ -1052,9 +1190,8 @@ app.get('/api/status', async (req, res) => {
   try {
     const { deviceId } = req.query;
     const query = deviceId ? { deviceId } : {};
-    const latestDoc = await MeterData.findOne(query).sort({ timestamp: -1 });
-    if (!latestDoc) return res.status(404).json({ error: 'No data found' });
-    const latest = latestDoc.toObject();
+    const latest = await MeterData.findOne(query).sort({ timestamp: -1 }).lean();
+    if (!latest) return res.status(404).json({ error: 'No data found' });
 
     const devId = latest.deviceId || deviceId;
     if (devId) {
@@ -1073,23 +1210,15 @@ app.get('/api/status', async (req, res) => {
       }
 
       const baseDevId = getBaseDeviceId(devId);
-      const existingCaps = await CapacitorState.find({ deviceId: baseDevId });
-      const capsMap = {};
-      for (const doc of existingCaps) {
-        capsMap[doc.capacitorKey] = {
-          status: doc.status,
-          lastChanged: doc.lastChanged
-        };
-      }
-      latest.capacitors = capsMap;
-      const deviceDoc = await Device.findOne({ deviceId: baseDevId });
+      latest.capacitors = { ...(await getCapacitorStatesCached(baseDevId)) };
+      const deviceDoc = await getDeviceMetaCached(baseDevId);
       latest.capacitorCount = deviceDoc ? (deviceDoc.capacitorCount || 10) : 10;
       latest.deviceType = deviceDoc ? (deviceDoc.deviceType || 'EMS') : 'EMS';
       latest.parentDeviceId = baseDevId;
       latest.meterId = isMeter2Id(devId) ? 2 : (latest.meterId || 1);
       latest.hasMeter2 = isMeter2Id(devId)
         ? true
-        : Boolean(latest.hasMeter2 || deviceStatuses.has(getMeter2DeviceId(baseDevId)) || await MeterData.exists({ deviceId: getMeter2DeviceId(baseDevId) }));
+        : Boolean(latest.hasMeter2 || knownMeter2Devices.has(baseDevId) || deviceStatuses.has(getMeter2DeviceId(baseDevId)));
     }
 
     res.json(latest);
@@ -1103,35 +1232,33 @@ app.get('/api/status', async (req, res) => {
 // History Data for Graph (Hour/Day breakdown)
 app.get('/api/history', async (req, res) => {
   try {
-    const { range } = req.query; // 'hour' or 'day'
-    const now = new Date();
-    const startDate = range === 'hour'
-      ? new Date(now.getTime() - 60 * 60 * 1000)
-      : getISTMidnight(now);
+    const { range, deviceId } = req.query; // 'hour' or 'day'
+    const normalizedRange = range === 'hour' ? 'hour' : 'day';
+    const cacheKey = `history:${deviceId || 'all'}:${normalizedRange}`;
 
-    // console.log(`📊 Fetching history for range: ${range}`);
-    const { deviceId } = req.query;
-    const query = { timestamp: { $gte: startDate, $lte: now } };
-    if (deviceId) query.deviceId = deviceId;
-    
-    const data = await MeterData.find(query).sort({ timestamp: 1 });
-    // console.log(`📈 Found ${data.length} history records`);
-    // In production, we might want to group this data instead of returning all raw points.
-    // However, since readings are every 7s, an hour is ~360 points (fine for chart).
-    // A day is ~8640 points (might need downsampling, doing simple skip for now)
-    
-    let chartData = data;
-    if (range !== 'hour' && data.length > 720) {
-      const step = Math.floor(data.length / 720);
-      chartData = data.filter((_, i) => i % step === 0 || i === data.length - 1);
-    }
+    const chartData = await getCached(cacheKey, 25000, async () => {
+      const now = new Date();
+      const startDate = normalizedRange === 'hour'
+        ? new Date(now.getTime() - 60 * 60 * 1000)
+        : getISTMidnight(now);
 
-    res.json(chartData.map(d => ({ 
-      timestamp: d.timestamp, 
-      KWH: d.KWH, 
-      KVA: d.KVA, 
-      KW: d.KW 
-    })));
+      const query = { timestamp: { $gte: startDate, $lte: now } };
+      if (deviceId) query.deviceId = deviceId;
+
+      const data = await MeterData.find(query)
+        .select('timestamp KWH KVA KW -_id')
+        .sort({ timestamp: 1 })
+        .lean();
+
+      let result = data;
+      if (normalizedRange !== 'hour' && data.length > 360) {
+        const step = Math.floor(data.length / 360);
+        result = data.filter((_, i) => i % step === 0 || i === data.length - 1);
+      }
+      return result;
+    });
+
+    res.json(chartData);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1167,8 +1294,8 @@ app.post('/api/settings', verifyToken, async (req, res) => {
       { userEmail },
       { $set: updates },
       { returnDocument: 'after', upsert: true }
-    );
-    // console.log(`✅ Settings updated for ${userEmail}:`, updates);
+    ).lean();
+    userSettingsCache.set(userEmail.toLowerCase(), { settings, expiresAt: Date.now() + 60 * 1000 });
     res.json(settings);
   } catch(err) { res.status(500).json({ error: err.message }); }
 });
@@ -1176,8 +1303,8 @@ app.post('/api/settings', verifyToken, async (req, res) => {
 // Get Notification History
 app.get('/api/notifications', verifyToken, async (req, res) => {
   try {
-    const userEmail = req.user.email;
-    const latest = await Notification.find({ userEmail }).sort({ timestamp: -1 }).limit(70);
+    const userEmail = req.user.email.toLowerCase();
+    const latest = await Notification.find({ userEmail }).sort({ timestamp: -1 }).limit(70).lean();
     res.json(latest);
   } catch(err) { res.status(500).json({ error: err.message }); }
 });
@@ -1476,12 +1603,14 @@ app.get('/api/today-usage', async (req, res) => {
     const { deviceId } = req.query;
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
 
-    const todayConsumption = await calculateTodayConsumption(deviceId);
-    const todayKvaConsumption = await calculateTodayKvaConsumption(deviceId);
-    res.json({ 
-      todayKWh: todayConsumption,
-      todayKVAh: todayKvaConsumption
+    const payload = await getCached(`today:${deviceId}`, 25000, async () => {
+      const [todayConsumption, todayKvaConsumption] = await Promise.all([
+        calculateTodayConsumption(deviceId),
+        calculateTodayKvaConsumption(deviceId)
+      ]);
+      return { todayKWh: todayConsumption, todayKVAh: todayKvaConsumption };
     });
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1495,54 +1624,53 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
     const { deviceId, days: daysCount = 7 } = req.query;
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
 
-    const limit = Math.min(parseInt(daysCount), 60); // Cap at 60 days
-    const results = [];
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    
-    for (let i = limit - 1; i >= 0; i--) {
-      const targetDate = getISTMidnight(new Date(Date.now() - i * 24 * 60 * 60 * 1000));
-      const istDayName = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'Asia/Kolkata',
-        weekday: 'short'
-      }).format(targetDate);
+    const limit = Math.min(parseInt(daysCount, 10) || 7, 60); // Cap at 60 days
+    const results = await getCached(`hist:${deviceId}:${limit}`, 60000, async () => {
+      const rows = [];
+      const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      
+      for (let i = limit - 1; i >= 0; i--) {
+        const targetDate = getISTMidnight(new Date(Date.now() - i * 24 * 60 * 60 * 1000));
+        const istDayName = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Kolkata',
+          weekday: 'short'
+        }).format(targetDate);
 
-      let kwh = 0;
-      let kvah = 0;
-      if (i === 0) {
-        // Today is live
-        kwh = await calculateTodayConsumption(deviceId);
-        kvah = await calculateTodayKvaConsumption(deviceId);
-      } else {
-        // Historical
-        const record = await DailyUsage.findOne({ deviceId, date: targetDate });
-        if (record) {
-          kwh = record.totalKWh || 0;
-          kvah = record.totalKVAh || 0;
-          if (!kvah) {
-            const fallback = await calculateHistoricalDayStats(deviceId, targetDate);
-            if (fallback && fallback.totalKVAh > 0) {
-              kvah = fallback.totalKVAh;
-              await DailyUsage.updateOne({ _id: record._id }, { $set: { totalKVAh: kvah } });
-            }
-          }
+        let kwh = 0;
+        let kvah = 0;
+        if (i === 0) {
+          kwh = await calculateTodayConsumption(deviceId);
+          kvah = await calculateTodayKvaConsumption(deviceId);
         } else {
-          // Fallback: If summary is missing but data is recent (within 2 days), calculate it
-          const fallback = await calculateHistoricalDayStats(deviceId, targetDate);
-          kwh = fallback ? (fallback.totalKWh || 0) : 0;
-          kvah = fallback ? (fallback.totalKVAh || 0) : 0;
+          const record = await DailyUsage.findOne({ deviceId, date: targetDate }).lean();
+          if (record) {
+            kwh = record.totalKWh || 0;
+            kvah = record.totalKVAh || 0;
+            if (!kvah) {
+              const fallback = await calculateHistoricalDayStats(deviceId, targetDate);
+              if (fallback && fallback.totalKVAh > 0) {
+                kvah = fallback.totalKVAh;
+                await DailyUsage.updateOne({ _id: record._id }, { $set: { totalKVAh: kvah } });
+              }
+            }
+          } else {
+            const fallback = await calculateHistoricalDayStats(deviceId, targetDate);
+            kwh = fallback ? (fallback.totalKWh || 0) : 0;
+            kvah = fallback ? (fallback.totalKVAh || 0) : 0;
+          }
+        }
+
+        if (kvah > 0 || i === 0) {
+          rows.push({
+            label: istDayName || dayNames[targetDate.getDay()],
+            fullDate: targetDate,
+            kwh: kwh,
+            kvah: kvah
+          });
         }
       }
-
-      // Only include day if data was recorded (kvah > 0) OR if it's Today (i === 0)
-      if (kvah > 0 || i === 0) {
-        results.push({
-          label: istDayName || dayNames[targetDate.getDay()],
-          fullDate: targetDate,
-          kwh: kwh,
-          kvah: kvah
-        });
-      }
-    }
+      return rows;
+    });
 
     res.json(results);
   } catch (err) {
@@ -1558,6 +1686,8 @@ app.get('/api/analysis/period-stats', async (req, res) => {
     
     const start = fromDate ? new Date(fromDate) : getISTMidnight(new Date());
     const end = toDate ? new Date(toDate) : getISTEndOfDay(new Date());
+    const cacheKey = `pstats:${deviceId}:${start.toISOString().slice(0, 13)}:${end.toISOString().slice(0, 13)}`;
+    const payload = await getCached(cacheKey, 30000, async () => {
     const todayStart = getISTMidnight(new Date());
 
     // 1. Get History from DailyUsage (up to yesterday)
@@ -1655,11 +1785,13 @@ app.get('/api/analysis/period-stats', async (req, res) => {
     }
     const globalAvgPF = countPF > 0 ? totalPF / countPF : 0;
 
-    res.json({
+    return {
       kva: { max: kvaMax.val, maxTime: kvaMax.time, min: kvaMin.val, minTime: kvaMin.time },
       kw: { max: kwMax.val, maxTime: kwMax.time, min: kwMin.val, minTime: kwMin.time },
       avgPF: globalAvgPF
+    };
     });
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1673,6 +1805,8 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
     if (!Array.isArray(deviceIds)) deviceIds = [deviceIds];
 
     const start = fromDate ? new Date(fromDate) : getISTMidnight(new Date());
+    const cacheKey = `mixed:${deviceIds.join(',')}:${start.toISOString().slice(0, 10)}`;
+    const payload = await getCached(cacheKey, 30000, async () => {
     const todayStart = getISTMidnight(new Date());
 
     let totalConsumed = 0;
@@ -1775,7 +1909,7 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
       }
     }
 
-    res.json({
+    return {
       totalConsumedKWh: totalConsumed,
       totalConsumedKVAh: totalConsumedKVAh,
       avgPF: pfCount > 0 ? globalAvgPF / pfCount : 0,
@@ -1791,7 +1925,9 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
         min: globalMinKW || 0,
         minTime: globalMinKWTime
       }
+    };
     });
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1807,6 +1943,8 @@ app.get('/api/analysis/range-usage', async (req, res) => {
 
     const start = getISTMidnight(fromDate);
     const end = getISTEndOfDay(toDate);
+    const cacheKey = `range:${deviceId}:${start.toISOString().slice(0, 10)}:${end.toISOString().slice(0, 10)}`;
+    const payload = await getCached(cacheKey, 30000, async () => {
     const todayStart = getISTMidnight(new Date());
 
     // 1. Get archived totals for the range
@@ -1839,7 +1977,9 @@ app.get('/api/analysis/range-usage', async (req, res) => {
       totalKVaConsumed += await calculateTodayKvaConsumption(deviceId);
     }
 
-    res.json({ totalKWhConsumed: totalConsumed, totalKVaConsumed: totalKVaConsumed });
+    return { totalKWhConsumed: totalConsumed, totalKVaConsumed: totalKVaConsumed };
+    });
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1850,6 +1990,8 @@ app.get('/api/analysis/monthly-usage', async (req, res) => {
   try {
     const { deviceId } = req.query;
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+
+    const formattedData = await getCached(`monthly:${deviceId}`, 60000, async () => {
 
     const monthlyData = await DailyUsage.aggregate([
       { $match: { deviceId } },
@@ -1929,6 +2071,8 @@ app.get('/api/analysis/monthly-usage', async (req, res) => {
       });
     }
 
+    return formattedData;
+    });
     res.json(formattedData);
   } catch (err) {
     res.status(500).json({ error: err.message });

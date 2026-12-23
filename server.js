@@ -1105,14 +1105,9 @@ app.get('/api/history', async (req, res) => {
   try {
     const { range } = req.query; // 'hour' or 'day'
     const now = new Date();
-    const startDate = new Date();
-    
-    if (range === 'hour') {
-      startDate.setHours(now.getHours() - 1);
-    } else {
-      // Default to day (last 24 hours)
-      startDate.setHours(now.getHours() - 24);
-    }
+    const startDate = range === 'hour'
+      ? new Date(now.getTime() - 60 * 60 * 1000)
+      : getISTMidnight(now);
 
     // console.log(`📊 Fetching history for range: ${range}`);
     const { deviceId } = req.query;

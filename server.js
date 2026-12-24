@@ -212,21 +212,37 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
         [
           {
             $set: {
-              totalKWh: {
+              _scaledKWh: {
                 $cond: [{ $gt: ['$totalKWh', 50000] }, { $divide: ['$totalKWh', 1000] }, '$totalKWh']
               },
-              totalKVAh: {
+              _scaledKVAh: {
                 $cond: [{ $gt: ['$totalKVAh', 50000] }, { $divide: ['$totalKVAh', 1000] }, '$totalKVAh']
-              },
+              }
+            }
+          },
+          {
+            $set: {
+              totalKWh: { $cond: [{ $gt: ['$_scaledKWh', 10000] }, 0, '$_scaledKWh'] },
+              totalKVAh: { $cond: [{ $gt: ['$_scaledKVAh', 10000] }, 0, '$_scaledKVAh'] },
               m2WhScaled: true
             }
-          }
+          },
+          { $unset: ['_scaledKWh', '_scaledKVAh'] }
         ]
+      );
+      // Clear any corrupted Meter 2 daily energy outlier (>10,000 kWh/kVAh in a single day) from earlier rollover bugs
+      const m2CorruptDailyCleared = await DailyUsage.collection.updateMany(
+        {
+          deviceId: /__M2$/,
+          $or: [{ totalKWh: { $gt: 10000 } }, { totalKVAh: { $gt: 10000 } }]
+        },
+        { $set: { totalKWh: 0, totalKVAh: 0, m2WhScaled: true } }
       );
       const m2FixedTotal =
         (m2KwhFixed.modifiedCount || 0) +
         (m2KvahFixed.modifiedCount || 0) +
-        (m2DailyFixed.modifiedCount || 0);
+        (m2DailyFixed.modifiedCount || 0) +
+        (m2CorruptDailyCleared.modifiedCount || 0);
       if (m2FixedTotal > 0) {
         console.log(`🔧 Normalized ${m2FixedTotal} unscaled Meter 2 Wh/VAh entries to kWh/kVAh`);
       }

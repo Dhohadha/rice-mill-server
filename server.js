@@ -194,6 +194,43 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
         console.log(`🧹 Cleaned up ${result.deletedCount} invalid MeterData records`);
       }
 
+      // Normalize historical Meter 2 (__M2) Wh/VAh values previously saved without /1000 scaling
+      const m2KwhFixed = await MeterData.collection.updateMany(
+        { deviceId: /__M2$/, KWH: { $gt: 500000 } },
+        [{ $set: { KWH: { $divide: ['$KWH', 1000] } } }]
+      );
+      const m2KvahFixed = await MeterData.collection.updateMany(
+        { deviceId: /__M2$/, KVAH: { $gt: 500000 } },
+        [{ $set: { KVAH: { $divide: ['$KVAH', 1000] } } }]
+      );
+      const m2DailyFixed = await DailyUsage.collection.updateMany(
+        {
+          deviceId: /__M2$/,
+          m2WhScaled: { $ne: true },
+          $or: [{ totalKWh: { $gt: 50000 } }, { totalKVAh: { $gt: 50000 } }]
+        },
+        [
+          {
+            $set: {
+              totalKWh: {
+                $cond: [{ $gt: ['$totalKWh', 50000] }, { $divide: ['$totalKWh', 1000] }, '$totalKWh']
+              },
+              totalKVAh: {
+                $cond: [{ $gt: ['$totalKVAh', 50000] }, { $divide: ['$totalKVAh', 1000] }, '$totalKVAh']
+              },
+              m2WhScaled: true
+            }
+          }
+        ]
+      );
+      const m2FixedTotal =
+        (m2KwhFixed.modifiedCount || 0) +
+        (m2KvahFixed.modifiedCount || 0) +
+        (m2DailyFixed.modifiedCount || 0);
+      if (m2FixedTotal > 0) {
+        console.log(`🔧 Normalized ${m2FixedTotal} unscaled Meter 2 Wh/VAh entries to kWh/kVAh`);
+      }
+
       // Repair records previously stored +5h30m ahead when EC2 UTC parsed naive IST timestamps as UTC
       const futureCutoff = new Date(Date.now() + 2 * 60 * 1000);
       const futureDocs = await MeterData.find({ timestamp: { $gt: futureCutoff } })
@@ -864,14 +901,16 @@ mqttClient.on('message', async (topic, message) => {
           deviceStatuses.set(meter2DeviceId, 'offline');
         }
 
-        // Meter 2 reports TotalKW1 / TotalKVA1 / TotalWh1 / TotalVAh1 directly in kW / kVA / kWh / kVAh (no /1000 needed).
-        // Fall back to TotalWatts1 / 1000 or TotalVA1 / 1000 only if TotalKW1 / TotalKVA1 is absent or 0 while Watts/VA > 0.
+        // Meter 2 reports TotalKW1 / TotalKVA1 directly in kW / kVA,
+        // while TotalWh1 / TotalVAh1 arrive in Wh / VAh (divide by 1000 for kWh / kVAh).
         const kw2 = (payload.TotalKW1 != null && (Number(payload.TotalKW1) !== 0 || payload.TotalWatts1 == null || Number(payload.TotalWatts1) === 0))
           ? Number(payload.TotalKW1)
           : (Number(payload.TotalWatts1 ?? 0) / 1000);
         const kva2 = (payload.TotalKVA1 != null && (Number(payload.TotalKVA1) !== 0 || payload.TotalVA1 == null || Number(payload.TotalVA1) === 0))
           ? Number(payload.TotalKVA1)
           : (Number(payload.TotalVA1 ?? 0) / 1000);
+        const kwh2 = payload.TotalWh1 != null ? (Number(payload.TotalWh1) / 1000) : 0;
+        const kvah2 = payload.TotalVAh1 != null ? (Number(payload.TotalVAh1) / 1000) : 0;
 
         meter2Payload = {
           deviceId: meter2DeviceId,
@@ -881,8 +920,8 @@ mqttClient.on('message', async (topic, message) => {
           KW: kw2,
           KVA: kva2,
           PF: payload.TotalPF1 != null ? Number(payload.TotalPF1) : 0,
-          KWH: payload.TotalWh1 != null ? Number(payload.TotalWh1) : 0,
-          KVAH: payload.TotalVAh1 != null ? Number(payload.TotalVAh1) : 0,
+          KWH: kwh2,
+          KVAH: kvah2,
           capacitors: currentCapacitorStatesMap,
           capacitorCount,
           deviceType,

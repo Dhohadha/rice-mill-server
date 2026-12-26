@@ -14,6 +14,11 @@ function toPlainMeterNames(raw) {
   return {};
 }
 
+function normalizeDeviceType(rawType) {
+  if (rawType === 'APFC' || rawType === 'MS') return rawType;
+  return 'EMS';
+}
+
 async function buildEnrichedUserObj(user) {
   const userObj = user.toObject({ flattenMaps: true });
   userObj.meterNames = toPlainMeterNames(userObj.meterNames);
@@ -28,13 +33,28 @@ async function buildEnrichedUserObj(user) {
   }
 
   const dualMeterDevices = [];
-  for (const dId of (userObj.assignedDevices || [])) {
-    const trimmed = String(dId || '').trim();
-    if (!trimmed) continue;
+  const deviceConfigs = [];
+  const assignedList = (userObj.assignedDevices || []).map(d => String(d || '').trim()).filter(Boolean);
+  const devicesMeta = assignedList.length > 0
+    ? await Device.find({ deviceId: { $in: assignedList } }).select('deviceId deviceName capacitorCount isActive deviceType').lean()
+    : [];
+  const devMap = {};
+  devicesMeta.forEach(d => { devMap[d.deviceId] = d; });
+
+  for (const trimmed of assignedList) {
+    const meta = devMap[trimmed];
+    deviceConfigs.push({
+      deviceId: trimmed,
+      deviceName: meta?.deviceName || 'Rice Mill',
+      capacitorCount: meta?.capacitorCount ?? 10,
+      isActive: meta?.isActive ?? true,
+      deviceType: meta?.deviceType || 'EMS',
+    });
     if (await MeterData.exists({ deviceId: `${trimmed}__M2` })) {
       dualMeterDevices.push(trimmed);
     }
   }
+  userObj.deviceConfigs = deviceConfigs;
   userObj.dualMeterDevices = dualMeterDevices;
   return userObj;
 }
@@ -252,7 +272,7 @@ router.post('/register', async (req, res) => {
 
     if (trimmedDevId) {
       const capsCount = parseInt(capacitorCount, 10) || 10;
-      const devType = deviceType === 'APFC' ? 'APFC' : 'EMS';
+      const devType = normalizeDeviceType(deviceType);
       await Device.findOneAndUpdate(
         { deviceId: trimmedDevId },
         { $set: { capacitorCount: capsCount, deviceType: devType } },
@@ -346,7 +366,7 @@ router.post('/:email/devices', async (req, res) => {
     const { email } = req.params;
     const deviceId = req.body.deviceId ? req.body.deviceId.trim() : '';
     const capacitorCount = req.body.capacitorCount ? parseInt(req.body.capacitorCount, 10) : 10;
-    const deviceType = req.body.deviceType === 'APFC' ? 'APFC' : 'EMS';
+    const deviceType = normalizeDeviceType(req.body.deviceType);
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
 
     let user = await User.findOne({ email: email.toLowerCase() });
@@ -431,7 +451,7 @@ router.put('/:email/devices/:oldDeviceId', async (req, res) => {
     if (deviceName !== undefined) updates.deviceName = deviceName;
     if (capacitorCount !== undefined) updates.capacitorCount = parseInt(capacitorCount, 10);
     if (isActive !== undefined) updates.isActive = Boolean(isActive);
-    if (deviceType !== undefined) updates.deviceType = deviceType === 'APFC' ? 'APFC' : 'EMS';
+    if (deviceType !== undefined) updates.deviceType = normalizeDeviceType(deviceType);
 
     await Device.findOneAndUpdate(
       { deviceId: trimmedNewId },

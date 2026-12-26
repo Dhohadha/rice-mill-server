@@ -36,6 +36,19 @@ const meterDataSchema = new mongoose.Schema({
   I3: Number,
   Freq: Number,
   IN: Number,
+  ImportWh: Number,
+  ExportWh: Number,
+  NetWh: Number,
+  ImportVAh: Number,
+  ExportVAh: Number,
+  ImportVArh: Number,
+  ExportVArh: Number,
+  ForwardedWh: Number,
+  ForwardedVAh: Number,
+  LagVArh: Number,
+  LastFailure: String,
+  SignalQuality: String,
+  DeviceTimestamp: String,
   status: { type: String, default: 'online' },
   errorCode: Number,
   errorMessage: String,
@@ -45,7 +58,7 @@ const meterDataSchema = new mongoose.Schema({
 
 // Compound index for fast per-device time queries & latest status lookup
 meterDataSchema.index({ deviceId: 1, timestamp: -1 });
-// TTL Index to delete data older than 24 hours
-meterDataSchema.index({ timestamp: 1 }, { expireAfterSeconds: 86400 });
+// TTL Index to delete data older than 48 hours (supports hourly analysis & email reports)
+meterDataSchema.index({ timestamp: 1 }, { expireAfterSeconds: 172800 });
 
 module.exports = mongoose.model('MeterData', meterDataSchema);

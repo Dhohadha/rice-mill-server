@@ -11,97 +11,164 @@ const reportService = require('./reportService');
  * Send an email with attachments
  */
 async function sendMail({ to, subject, html, attachments }) {
-  const host = process.env.SMTP_HOST;
-  const port = parseInt(process.env.SMTP_PORT || '587');
-  const user = process.env.SMTP_USER;
-  const pass = process.env.SMTP_PASS;
+  const host = (process.env.SMTP_HOST || '').trim();
+  const port = parseInt(process.env.SMTP_PORT || '587', 10);
+  const user = (process.env.SMTP_USER || '').trim();
+  const rawPass = (process.env.SMTP_PASS || '').split('#')[0].trim();
+  const pass = rawPass.replace(/\s+/g, '');
 
   if (!host || !user || !pass) {
     console.warn('⚠️ [SMTP] Environment variables not fully configured. Skipping mail dispatch.');
-    return { success: false, reason: 'SMTP credentials missing in server .env' };
+    return {
+      success: false,
+      smtpMissing: true,
+      reason: 'SMTP credentials missing in server .env'
+    };
   }
 
-  const transporter = nodemailer.createTransport({
-    host,
-    port,
-    secure: port === 465,
-    auth: { user, pass }
-  });
+  try {
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      auth: { user, pass },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000
+    });
 
-  const mailOptions = {
-    from: `"Rice Mill IoT Monitor" <${user}>`,
-    to,
-    subject,
-    html,
-    attachments
-  };
+    const mailOptions = {
+      from: `"Grid Pulse IoT Monitor" <${user}>`,
+      to,
+      subject,
+      html,
+      attachments
+    };
 
-  const info = await transporter.sendMail(mailOptions);
-  console.log(`📧 [SMTP] Email sent successfully to ${to}: ${info.messageId}`);
-  return { success: true, messageId: info.messageId };
+    const info = await transporter.sendMail(mailOptions);
+    console.log(`📧 [SMTP] Email sent successfully to ${to}: ${info.messageId}`);
+    return { success: true, messageId: info.messageId };
+  } catch (err) {
+    console.error(`❌ [SMTP] Failed sending email to ${to}:`, err.message);
+    return {
+      success: false,
+      smtpMissing: false,
+      reason: err.message
+    };
+  }
 }
 
 /**
  * Main function: Generates Excel reports with embedded graphs and emails them to user
  */
-async function processDailyEmailExport(userEmail, date, forceSend = false) {
-  const settings = await UserSettings.findOne({ userEmail });
+async function processDailyEmailExport(userEmail, date, forceSend = false, requestedDeviceId = null) {
+  const normalizedEmail = String(userEmail || '').trim().toLowerCase();
+  const settings = await UserSettings.findOne({
+    userEmail: { $in: [userEmail, normalizedEmail] }
+  }).lean();
   
-  if (!settings) {
-    console.log(`⚠️ [Email Export] Skipped for ${userEmail}: No settings found.`);
+  if (!settings && !forceSend) {
+    console.log(`⚠️ [Email Export] Skipped for ${normalizedEmail}: No settings found.`);
     return { success: false, reason: 'UserSettings not found' };
   }
 
-  if (!settings.isEmailReportEnabled && !forceSend) {
-    console.log(`⚠️ [Email Export] Skipped for ${userEmail}: Email reports not enabled.`);
+  if (settings && !settings.isEmailReportEnabled && !forceSend) {
+    console.log(`⚠️ [Email Export] Skipped for ${normalizedEmail}: Email reports not enabled.`);
     return { success: false, reason: 'Email reports are disabled for this user' };
   }
 
-  const targetEmail = settings.reportEmail && settings.reportEmail.trim().length > 0 
-    ? settings.reportEmail.trim() 
-    : userEmail;
+  const targetEmail = (settings && settings.reportEmail && settings.reportEmail.trim().length > 0)
+    ? settings.reportEmail.trim()
+    : normalizedEmail;
 
   // Fetch user's assigned devices and expand any dual-meter devices (*__M2)
-  const user = await User.findOne({ email: userEmail });
-  const baseDeviceIds = (user && user.assignedDevices && user.assignedDevices.length > 0)
-    ? user.assignedDevices
-    : ['RICE_MILL_001', 'APFC_001', 'EMS_002'];
+  const user = await User.findOne({ email: normalizedEmail }).lean();
+  let baseDeviceIds = (user && user.assignedDevices && user.assignedDevices.length > 0)
+    ? user.assignedDevices.map(d => String(d).trim()).filter(Boolean)
+    : [];
+  if (baseDeviceIds.length === 0 && requestedDeviceId) {
+    baseDeviceIds = [String(requestedDeviceId).trim()];
+  }
+  if (baseDeviceIds.length === 0) {
+    baseDeviceIds = ['RICE_MILL_001'];
+  }
 
-  const deviceIds = [];
-  for (const id of baseDeviceIds) {
-    deviceIds.push(id);
-    const m2Id = `${id}__M2`;
-    const hasM2 = await DailyUsage.exists({ deviceId: m2Id, date }) || await MeterData.exists({ deviceId: m2Id });
-    if (hasM2) {
-      deviceIds.push(m2Id);
+  let reportDate = reportService.getISTMidnight(date || new Date(Date.now() - 24 * 60 * 60 * 1000));
+  const buildExpandedDevices = async (targetIstDate) => {
+    const ids = [];
+    for (const id of baseDeviceIds) {
+      ids.push(id);
+      const m2Id = `${id}__M2`;
+      const hasM2 = await DailyUsage.exists({ deviceId: m2Id, date: targetIstDate }) || await MeterData.exists({ deviceId: m2Id });
+      if (hasM2) ids.push(m2Id);
+    }
+    return ids;
+  };
+
+  let deviceIds = await buildExpandedDevices(reportDate);
+
+  // On manual test-export, if yesterday has neither summary nor logs, fall back to today IST so user gets live data
+  if (forceSend) {
+    const start = reportService.getISTMidnight(reportDate);
+    const end = reportService.getISTEndOfDay(reportDate);
+    const hasSummary = await DailyUsage.exists({ deviceId: { $in: deviceIds }, date: start });
+    const hasLogs = await MeterData.exists({ deviceId: { $in: deviceIds }, timestamp: { $gte: start, $lte: end } });
+    if (!hasSummary && !hasLogs) {
+      reportDate = reportService.getISTMidnight(new Date());
+      deviceIds = await buildExpandedDevices(reportDate);
     }
   }
 
-  const dateStr = date.toISOString().split('T')[0];
-  console.log(`📊 Generating Collective Multi-Device Excel report with visual graphs for ${userEmail} (${deviceIds.length} devices) on ${dateStr}...`);
+  const istStart = reportService.getISTMidnight(reportDate);
+  const istEnd = reportService.getISTEndOfDay(reportDate);
+  const dateStr = new Date(reportDate).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  console.log(`📊 Generating Collective Multi-Device Excel report with visual graphs for ${normalizedEmail} (${deviceIds.length} devices) on ${dateStr}...`);
 
-  // Gather daily summaries
+  // Gather daily summaries (with live hourly fallback if today / unarchived)
   const deviceSummaries = [];
   for (const id of deviceIds) {
-    const summary = await DailyUsage.findOne({ deviceId: id, date }) || {};
-    deviceSummaries.push({
-      deviceId: id,
-      totalKWh: summary.totalKWh || 0,
-      totalKVAh: summary.totalKVAh || 0,
-      maxKW: summary.maxKW || 0,
-      maxKVA: summary.maxKVA || 0,
-      avgPF: summary.avgPF || 0
-    });
+    const summary = await DailyUsage.findOne({ deviceId: id, date: istStart }).lean();
+    if (summary) {
+      deviceSummaries.push({
+        deviceId: id,
+        totalKWh: summary.totalKWh || 0,
+        totalKVAh: summary.totalKVAh || 0,
+        maxKW: summary.maxKW || 0,
+        maxKVA: summary.maxKVA || 0,
+        avgPF: summary.avgPF || 0
+      });
+    } else {
+      const [hourly, pts] = await Promise.all([
+        reportService.computeHourlyDeviceBreakdown(id, istStart),
+        MeterData.find({ deviceId: id, timestamp: { $gte: istStart, $lte: istEnd } }).select('KW KVA PF').lean()
+      ]);
+      const sumKwh = hourly.reduce((s, r) => s + r.kwh, 0);
+      const sumKvah = hourly.reduce((s, r) => s + r.kvah, 0);
+      const maxKW = pts.length > 0 ? Math.max(...pts.map(p => p.KW || 0)) : 0;
+      const maxKVA = pts.length > 0 ? Math.max(...pts.map(p => p.KVA || 0)) : 0;
+      const avgPF = pts.length > 0 ? pts.reduce((s, p) => s + (p.PF || 0), 0) / pts.length : 0;
+      deviceSummaries.push({ deviceId: id, totalKWh: sumKwh, totalKVAh: sumKvah, maxKW, maxKVA, avgPF });
+    }
   }
 
   // Generate Excel buffer with embedded charts plotted from raw logs
-  const excelBuffer = await reportService.generateMultiDeviceExcelData(deviceIds, date);
+  const excelBuffer = await reportService.generateMultiDeviceExcelData(deviceIds, reportDate);
 
-  // Save reports locally in exports directory
+  // Save reports locally in exports directory & prune files > 7 days old
   const exportDir = path.join(__dirname, '../exports');
   if (!fs.existsSync(exportDir)) {
     fs.mkdirSync(exportDir, { recursive: true });
   }
+  try {
+    const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (const file of fs.readdirSync(exportDir)) {
+      const fullPath = path.join(exportDir, file);
+      const stat = fs.statSync(fullPath);
+      if (stat.isFile() && stat.mtimeMs < cutoffMs) {
+        fs.unlinkSync(fullPath);
+      }
+    }
+  } catch (_) {}
 
   // Safe file writer to avoid EBUSY locks
   const safeWriteFile = (filePath, buffer) => {
@@ -242,15 +309,24 @@ async function processDailyEmailExport(userEmail, date, forceSend = false) {
       localExcelPath: excelPath,
       message: `Daily Excel report with embedded graphs for ${deviceIds.length} devices successfully emailed to ${targetEmail}!`
     };
-  } else {
-    // Return local fallback info if SMTP not configured
+  } else if (emailResult.smtpMissing) {
     return {
-      success: true,
+      success: false,
       demoMode: true,
       date: dateStr,
       deviceCount: deviceIds.length,
       localExcelPath: excelPath,
-      message: `Daily Excel report with graphs generated locally! (SMTP note: ${emailResult.reason}. Saved in server/exports/).`
+      reason: emailResult.reason,
+      message: `Report generated locally (server/exports), but email not sent: ${emailResult.reason}`
+    };
+  } else {
+    return {
+      success: false,
+      date: dateStr,
+      deviceCount: deviceIds.length,
+      localExcelPath: excelPath,
+      reason: emailResult.reason,
+      message: `Email sending failed: ${emailResult.reason}`
     };
   }
 }

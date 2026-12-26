@@ -7,7 +7,7 @@ const deviceSchema = new mongoose.Schema({
   isActive: { type: Boolean, default: true },
   relays: [{ name: { type: String }, state: { type: Boolean, default: false } }],
   capacitorCount: { type: Number, default: 10, min: 1, max: 12 },
-  deviceType: { type: String, enum: ['EMS', 'APFC'], default: 'EMS' }
+  deviceType: { type: String, enum: ['EMS', 'APFC', 'MS'], default: 'EMS' }
 }, { timestamps: true });
 
 module.exports = mongoose.model('Device', deviceSchema);

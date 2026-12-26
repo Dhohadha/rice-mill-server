@@ -29,6 +29,7 @@ const admin = require('firebase-admin');
 const userRoutes = require('./routes/userRoutes');
 const emailReportRoutes = require('./routes/emailReportRoutes');
 const { processDailyEmailExport } = require('./services/emailService');
+const { computeHourlyDeviceBreakdown } = require('./services/reportService');
 const { verifyToken } = require('./middleware/auth');
 
 // IST Timezone Utilities (Asia/Kolkata / UTC+5:30)
@@ -292,7 +293,7 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
 
 // MQTT Setup
 const MQTT_BROKER = 'mqtt://13.233.76.8:1883';
-const MQTT_TOPICS = ['EMS1/data', 'EMS/+/data', 'APFC1/data', 'APFCtst/data', 'APFC/+/data'];
+const MQTT_TOPICS = ['EMS1/data', 'EMS/+/data', 'APFC1/data', 'APFCtst/data', 'APFC/+/data', 'MS1/data', 'MS/+/data'];
 const mqttClient = mqtt.connect(MQTT_BROKER, {
   reconnectPeriod: 5000,
   keepalive: 60
@@ -323,6 +324,8 @@ const deviceMetaCache = new Map(); // deviceId -> { data, expiresAt }
 const usersByDeviceCache = new Map(); // baseDeviceId -> { users, expiresAt }
 const userSettingsCache = new Map(); // normalizedEmail -> { settings, expiresAt }
 const checkedStaleRecoveryKeys = new Set(); // Check lingering DB active alerts once per key
+const msLastProcessedTimes = new Map(); // deviceId -> last processed timestamp for 1 msg / 5 sec MS throttling
+const MS_THROTTLE_MS = 5000;
 
 async function getDeviceMetaCached(deviceId) {
   const now = Date.now();
@@ -534,7 +537,7 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
       },
       {
         type: 'POWER',
-        isBreached: Boolean(kwVal != null && powerLimitVal != null && kwVal > powerLimitVal),
+        isBreached: Boolean(kwVal != null && powerLimitVal != null && Math.abs(kwVal) > powerLimitVal),
         msg: `[${displayLabel}] POWER Alert: Current kW (${kwVal}) exceeded limit (${powerLimitVal})!`
       },
       {
@@ -673,22 +676,46 @@ mqttClient.on('message', async (topic, message) => {
   // console.log(`📩 Received message on [${topic}]:`, message.toString());
   
   let deviceId = null;
+  let topicDeviceType = null;
   if (topic === 'EMS1/data') {
     deviceId = 'RICE_MILL_001';
   } else if (topic === 'APFC1/data') {
     deviceId = 'APFC_001';
+    topicDeviceType = 'APFC';
   } else if (topic === 'APFCtst/data') {
     deviceId = 'APFC_v1';
+    topicDeviceType = 'APFC';
+  } else if (topic === 'MS1/data') {
+    deviceId = 'MS_001';
+    topicDeviceType = 'MS';
   } else if (topic.startsWith('EMS/') && topic.endsWith('/data')) {
     // Pattern: EMS/DEVICE_ID/data
     deviceId = topic.split('/')[1];
   } else if (topic.startsWith('APFC/') && topic.endsWith('/data')) {
     // Pattern: APFC/DEVICE_ID/data
     deviceId = topic.split('/')[1];
+    topicDeviceType = 'APFC';
+  } else if (topic.startsWith('MS/') && topic.endsWith('/data')) {
+    // Pattern: MS/DEVICE_ID/data
+    deviceId = topic.split('/')[1];
+    topicDeviceType = 'MS';
   }
 
   if (deviceId) {
     try {
+      const deviceDoc = await getDeviceMetaCached(deviceId);
+      const isTopicOrConfiguredMs = topicDeviceType === 'MS' || (deviceDoc && deviceDoc.deviceType === 'MS');
+
+      // Throttle high-frequency Monitoring System (MS) streams (~2 msg/s) down to 1 msg per 5s BEFORE JSON parsing
+      const nowMs = Date.now();
+      if (isTopicOrConfiguredMs) {
+        const lastMsTime = msLastProcessedTimes.get(deviceId) || 0;
+        if (nowMs - lastMsTime < MS_THROTTLE_MS) {
+          return;
+        }
+        msLastProcessedTimes.set(deviceId, nowMs);
+      }
+
       const rawStr = message.toString().trim();
       if (!rawStr) return;
 
@@ -708,7 +735,40 @@ mqttClient.on('message', async (topic, message) => {
       }
 
       if (!payload || typeof payload !== 'object') return;
-      if (payload.status === "no_data") return; 
+      if (payload.status === "no_data") return;
+
+      // Detect Monitoring System (MS) payload shape even if deviceType wasn't pre-set in DB
+      const hasMsPayloadFields = Boolean(
+        payload.ExportWh !== undefined ||
+        payload.ForwardedWh !== undefined ||
+        payload.LagVArh !== undefined ||
+        payload.NetWh !== undefined
+      );
+      const isMsDevice = isTopicOrConfiguredMs || hasMsPayloadFields;
+
+      if (!isTopicOrConfiguredMs && hasMsPayloadFields) {
+        const lastMsTime = msLastProcessedTimes.get(deviceId) || 0;
+        if (nowMs - lastMsTime < MS_THROTTLE_MS) {
+          return;
+        }
+        msLastProcessedTimes.set(deviceId, nowMs);
+        // Auto-tag Device as 'MS' if not yet configured
+        if (!deviceDoc || deviceDoc.deviceType !== 'MS') {
+          await Device.findOneAndUpdate(
+            { deviceId },
+            { $set: { deviceType: 'MS' } },
+            { upsert: true }
+          );
+          deviceMetaCache.delete(deviceId);
+        }
+      } else if (topicDeviceType === 'MS' && (!deviceDoc || deviceDoc.deviceType !== 'MS')) {
+        await Device.findOneAndUpdate(
+          { deviceId },
+          { $set: { deviceType: 'MS' } },
+          { upsert: true }
+        );
+        deviceMetaCache.delete(deviceId);
+      }
 
       // Detect Error 226 (Power Off / MCCB Tripped)
       const isError226 = Boolean(
@@ -778,7 +838,10 @@ mqttClient.on('message', async (topic, message) => {
       const meter2DeviceId = getMeter2DeviceId(deviceId);
       const hasKnownMeter2 = hasMeter2InPayload || knownMeter2Devices.has(deviceId) || deviceStatuses.has(meter2DeviceId);
 
-      // Map incoming fields to schema fields (New Format Support - Meter 1)
+      // Map incoming fields to schema fields (New Format Support - Meter 1 & MS)
+      if (payload.Timestamp !== undefined) {
+        payload.DeviceTimestamp = String(payload.Timestamp);
+      }
       if (payload.MeterID !== undefined) {
         payload.meterId = payload.MeterID;
       } else {
@@ -788,29 +851,63 @@ mqttClient.on('message', async (topic, message) => {
         payload.errorCode = payload.Code;
       }
       if (payload.TotalKW !== undefined) {
-        payload.KW = payload.TotalKW / 1000;
+        payload.KW = Number(payload.TotalKW) / 1000;
       }
       if (payload.TotalKVA !== undefined) {
-        payload.KVA = payload.TotalKVA / 1000;
+        payload.KVA = Number(payload.TotalKVA) / 1000;
       }
       if (payload.TotalKVAR !== undefined) {
-        payload.KVAR = payload.TotalKVAR / 1000;
+        payload.KVAR = Number(payload.TotalKVAR) / 1000;
       }
       if (payload.TotalPF !== undefined) {
-        payload.PF = payload.TotalPF;
+        payload.PF = Number(payload.TotalPF);
       }
-      if (payload.ImportWh !== undefined) {
-        payload.KWH = payload.ImportWh;
-      }
-      if (payload.ImportVAh !== undefined) {
-        payload.KVAH = payload.ImportVAh;
+      if (isMsDevice) {
+        if (payload.KW_R !== undefined) payload.KW_R = Number(payload.KW_R) / 1000;
+        if (payload.KW_Y !== undefined) payload.KW_Y = Number(payload.KW_Y) / 1000;
+        if (payload.KW_B !== undefined) payload.KW_B = Number(payload.KW_B) / 1000;
+        if (payload.KVA_R !== undefined) payload.KVA_R = Number(payload.KVA_R) / 1000;
+        if (payload.KVA_Y !== undefined) payload.KVA_Y = Number(payload.KVA_Y) / 1000;
+        if (payload.KVA_B !== undefined) payload.KVA_B = Number(payload.KVA_B) / 1000;
+        if (payload.KVAR_R !== undefined) payload.KVAR_R = Number(payload.KVAR_R) / 1000;
+        if (payload.KVAR_Y !== undefined) payload.KVAR_Y = Number(payload.KVAR_Y) / 1000;
+        if (payload.KVAR_B !== undefined) payload.KVAR_B = Number(payload.KVAR_B) / 1000;
+
+        // MS reports energy registers in Wh / VAh / VArh; divide by 1000 for kWh / kVAh / kVArh
+        if (payload.ImportWh !== undefined) payload.ImportWh = Number(payload.ImportWh) / 1000;
+        if (payload.ExportWh !== undefined) payload.ExportWh = Number(payload.ExportWh) / 1000;
+        if (payload.NetWh !== undefined) payload.NetWh = Number(payload.NetWh) / 1000;
+        if (payload.ImportVAh !== undefined) payload.ImportVAh = Number(payload.ImportVAh) / 1000;
+        if (payload.ExportVAh !== undefined) payload.ExportVAh = Number(payload.ExportVAh) / 1000;
+        if (payload.ImportVArh !== undefined) payload.ImportVArh = Number(payload.ImportVArh) / 1000;
+        if (payload.ExportVArh !== undefined) payload.ExportVArh = Number(payload.ExportVArh) / 1000;
+        if (payload.ForwardedWh !== undefined) payload.ForwardedWh = Number(payload.ForwardedWh) / 1000;
+        if (payload.ForwardedVAh !== undefined) payload.ForwardedVAh = Number(payload.ForwardedVAh) / 1000;
+        if (payload.LagVArh !== undefined) payload.LagVArh = Number(payload.LagVArh) / 1000;
+
+        const impKwh = Number(payload.ImportWh || 0);
+        const expKwh = Number(payload.ExportWh || 0);
+        const fwdKwh = Number(payload.ForwardedWh || 0);
+        payload.KWH = (impKwh > 0 || expKwh > 0) ? (impKwh + expKwh) : fwdKwh;
+
+        const impKvah = Number(payload.ImportVAh || 0);
+        const expKvah = Number(payload.ExportVAh || 0);
+        const fwdKvah = Number(payload.ForwardedVAh || 0);
+        payload.KVAH = (impKvah > 0 || expKvah > 0) ? (impKvah + expKvah) : fwdKvah;
+      } else {
+        if (payload.ImportWh !== undefined) {
+          payload.KWH = payload.ImportWh;
+        }
+        if (payload.ImportVAh !== undefined) {
+          payload.KVAH = payload.ImportVAh;
+        }
       }
       if (payload.IR !== undefined) payload.I1 = payload.IR;
       if (payload.IY !== undefined) payload.I2 = payload.IY;
       if (payload.IB !== undefined) payload.I3 = payload.IB;
 
       // Map incoming fields to schema fields (Old Format Support)
-      if (payload.KW1 !== undefined) {
+      if (!isMsDevice && payload.KW1 !== undefined) {
         payload.KW_R = payload.KW1;
         payload.KW_Y = payload.KW2;
         payload.KW_B = payload.KW3;
@@ -832,48 +929,52 @@ mqttClient.on('message', async (topic, message) => {
         payload.Freq = payload.F;
       }
 
-      // Process Capacitor Statuses (S1 through S12) using in-memory cache; write to DB only on actual state toggle
+      // Process Capacitor Statuses (S1 through S12) for EMS/APFC; MS devices do not use capacitors
       const capacitorKeys = ['S1','S2','S3','S4','S5','S6','S7','S8','S9','S10','S11','S12'];
-      const hasCapacitorsInPayload = capacitorKeys.some(k => payload[k] !== undefined);
-      const cachedCaps = await getCapacitorStatesCached(deviceId);
+      const hasCapacitorsInPayload = !isMsDevice && capacitorKeys.some(k => payload[k] !== undefined);
       let currentCapacitorStatesMap = {};
 
-      if (hasCapacitorsInPayload) {
-        for (const key of capacitorKeys) {
-          if (payload[key] !== undefined) {
-            const boolStatus = Boolean(payload[key]);
-            const existingEntry = cachedCaps[key];
+      if (!isMsDevice) {
+        const cachedCaps = await getCapacitorStatesCached(deviceId);
+        if (hasCapacitorsInPayload) {
+          for (const key of capacitorKeys) {
+            if (payload[key] !== undefined) {
+              const boolStatus = Boolean(payload[key]);
+              const existingEntry = cachedCaps[key];
 
-            if (!existingEntry || existingEntry.status !== boolStatus) {
-              await CapacitorState.findOneAndUpdate(
-                { deviceId, capacitorKey: key },
-                {
-                  $set: { status: boolStatus, lastChanged: incomingTimestamp },
-                  $push: {
-                    history: {
-                      $each: [{ status: boolStatus, timestamp: incomingTimestamp }],
-                      $slice: -200
+              if (!existingEntry || existingEntry.status !== boolStatus) {
+                await CapacitorState.findOneAndUpdate(
+                  { deviceId, capacitorKey: key },
+                  {
+                    $set: { status: boolStatus, lastChanged: incomingTimestamp },
+                    $push: {
+                      history: {
+                        $each: [{ status: boolStatus, timestamp: incomingTimestamp }],
+                        $slice: -200
+                      }
                     }
-                  }
-                },
-                { upsert: true }
-              );
-              cachedCaps[key] = { status: boolStatus, lastChanged: incomingTimestamp };
-              if (existingEntry) {
-                console.log(`🔌 [Capacitor Changed] ${deviceId} ${key} -> ${boolStatus} at ${incomingTimestamp.toISOString()}`);
+                  },
+                  { upsert: true }
+                );
+                cachedCaps[key] = { status: boolStatus, lastChanged: incomingTimestamp };
+                if (existingEntry) {
+                  console.log(`🔌 [Capacitor Changed] ${deviceId} ${key} -> ${boolStatus} at ${incomingTimestamp.toISOString()}`);
+                }
               }
-            }
 
-            currentCapacitorStatesMap[key] = cachedCaps[key];
+              currentCapacitorStatesMap[key] = cachedCaps[key];
+            }
           }
+        } else {
+          currentCapacitorStatesMap = { ...cachedCaps };
         }
-      } else {
-        currentCapacitorStatesMap = { ...cachedCaps };
       }
 
-      const deviceDoc = await getDeviceMetaCached(deviceId);
-      const capacitorCount = deviceDoc ? (deviceDoc.capacitorCount || 10) : 10;
-      const deviceType = deviceDoc ? (deviceDoc.deviceType || 'EMS') : 'EMS';
+      const freshDeviceDoc = await getDeviceMetaCached(deviceId);
+      const capacitorCount = freshDeviceDoc ? (freshDeviceDoc.capacitorCount || 10) : 10;
+      const deviceType = isMsDevice
+        ? 'MS'
+        : (freshDeviceDoc ? (freshDeviceDoc.deviceType || topicDeviceType || 'EMS') : (topicDeviceType || 'EMS'));
 
       payload.capacitors = currentCapacitorStatesMap;
       payload.capacitorCount = capacitorCount;
@@ -1265,10 +1366,12 @@ app.get('/api/status', async (req, res) => {
       }
 
       const baseDevId = getBaseDeviceId(devId);
-      latest.capacitors = { ...(await getCapacitorStatesCached(baseDevId)) };
       const deviceDoc = await getDeviceMetaCached(baseDevId);
       latest.capacitorCount = deviceDoc ? (deviceDoc.capacitorCount || 10) : 10;
-      latest.deviceType = deviceDoc ? (deviceDoc.deviceType || 'EMS') : 'EMS';
+      latest.deviceType = deviceDoc ? (deviceDoc.deviceType || latest.deviceType || 'EMS') : (latest.deviceType || 'EMS');
+      latest.capacitors = latest.deviceType === 'MS'
+        ? {}
+        : { ...(await getCapacitorStatesCached(baseDevId)) };
       latest.parentDeviceId = baseDevId;
       latest.meterId = isMeter2Id(devId) ? 2 : (latest.meterId || 1);
       latest.hasMeter2 = isMeter2Id(devId)
@@ -1728,6 +1831,25 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
     });
 
     res.json(results);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 1.5 Get Hourly Consumed kWh & kVAh Breakdown for a specific day (IST)
+app.get('/api/analysis/hourly-usage', async (req, res) => {
+  try {
+    const { deviceId, date } = req.query;
+    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+
+    const targetDate = date ? getISTMidnight(date) : getISTMidnight(new Date());
+    const dateKey = new Date(targetDate).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+    const hourly = await getCached(`hourly:${deviceId}:${dateKey}`, 30000, async () => {
+      return await computeHourlyDeviceBreakdown(deviceId, targetDate);
+    });
+
+    res.json(hourly);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

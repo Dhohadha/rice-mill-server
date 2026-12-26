@@ -92,7 +92,10 @@ async function generateActivePowerChart(deviceIds, allPoints) {
   chart.setWidth(750).setHeight(330);
   chart.setBackgroundColor('#ffffff');
   try {
-    return await chart.toBinary();
+    return await Promise.race([
+      chart.toBinary(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('QuickChart timeout')), 8000))
+    ]);
   } catch (err) {
     console.error('⚠️ Error rendering Active Power chart:', err.message);
     return null;
@@ -149,7 +152,10 @@ async function generateApparentPowerChart(deviceIds, allPoints) {
   chart.setWidth(750).setHeight(330);
   chart.setBackgroundColor('#ffffff');
   try {
-    return await chart.toBinary();
+    return await Promise.race([
+      chart.toBinary(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('QuickChart timeout')), 8000))
+    ]);
   } catch (err) {
     console.error('⚠️ Error rendering Apparent Power chart:', err.message);
     return null;
@@ -206,7 +212,10 @@ async function generatePowerFactorChart(deviceIds, allPoints) {
   chart.setWidth(750).setHeight(330);
   chart.setBackgroundColor('#ffffff');
   try {
-    return await chart.toBinary();
+    return await Promise.race([
+      chart.toBinary(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('QuickChart timeout')), 8000))
+    ]);
   } catch (err) {
     console.error('⚠️ Error rendering Power Factor chart:', err.message);
     return null;
@@ -266,7 +275,10 @@ async function generatePlantDemandComparisonChart(hours, totalKwList, totalKvaLi
   chart.setWidth(750).setHeight(330);
   chart.setBackgroundColor('#ffffff');
   try {
-    return await chart.toBinary();
+    return await Promise.race([
+      chart.toBinary(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('QuickChart timeout')), 8000))
+    ]);
   } catch (err) {
     console.error('⚠️ Error rendering Plant Demand comparison chart:', err.message);
     return null;
@@ -335,6 +347,95 @@ async function generateMultiDevicePDFReport(deviceSummaries, dateStr, chartBuffe
 }
 
 /**
+ * Shared Helper: Compute 24-hour IST breakdown (avg KW/KVA/PF + consumed KWh/KVAh deltas per hour)
+ */
+async function computeHourlyDeviceBreakdown(deviceId, date, preloadedPoints = null) {
+  const start = getISTMidnight(date);
+  const end = getISTEndOfDay(date);
+
+  const dayPoints = preloadedPoints
+    ? preloadedPoints.filter(p => p.deviceId === deviceId)
+    : await MeterData.find({
+        deviceId,
+        timestamp: { $gte: start, $lte: end }
+      })
+        .select('timestamp KW KVA PF KWH KVAH')
+        .sort({ timestamp: 1 })
+        .lean();
+
+  const [prevKwhDoc, prevKvahDoc] = await Promise.all([
+    MeterData.findOne({ deviceId, timestamp: { $lt: start }, KWH: { $gt: 0 } })
+      .select('KWH')
+      .sort({ timestamp: -1 })
+      .lean(),
+    MeterData.findOne({ deviceId, timestamp: { $lt: start }, KVAH: { $gt: 0 } })
+      .select('KVAH')
+      .sort({ timestamp: -1 })
+      .lean()
+  ]);
+
+  let prevKwh = prevKwhDoc && prevKwhDoc.KWH > 0 ? prevKwhDoc.KWH : null;
+  let prevKvah = prevKvahDoc && prevKvahDoc.KVAH > 0 ? prevKvahDoc.KVAH : null;
+
+  const hoursList = [];
+  for (let h = 0; h < 24; h++) {
+    const pts = dayPoints.filter(d => getISTHour(d.timestamp) === h);
+    let avgKw = 0;
+    let avgKva = 0;
+    let avgPf = 0;
+    let consumedKwh = 0;
+    let consumedKvah = 0;
+
+    if (pts.length > 0) {
+      avgKw = pts.reduce((a, b) => a + (b.KW || 0), 0) / pts.length;
+      avgKva = pts.reduce((a, b) => a + (b.KVA || 0), 0) / pts.length;
+      avgPf = pts.reduce((a, b) => a + (b.PF || 0), 0) / pts.length;
+
+      for (const pt of pts) {
+        const curKwh = Number(pt.KWH || 0);
+        if (curKwh > 0) {
+          if (prevKwh === null) {
+            prevKwh = curKwh;
+          } else if (curKwh >= prevKwh) {
+            consumedKwh += (curKwh - prevKwh);
+            prevKwh = curKwh;
+          } else if (curKwh < prevKwh * 0.5) {
+            consumedKwh += curKwh;
+            prevKwh = curKwh;
+          }
+        }
+
+        const curKvah = Number(pt.KVAH || 0);
+        if (curKvah > 0) {
+          if (prevKvah === null) {
+            prevKvah = curKvah;
+          } else if (curKvah >= prevKvah) {
+            consumedKvah += (curKvah - prevKvah);
+            prevKvah = curKvah;
+          } else if (curKvah < prevKvah * 0.5) {
+            consumedKvah += curKvah;
+            prevKvah = curKvah;
+          }
+        }
+      }
+    }
+
+    hoursList.push({
+      hour: h,
+      label: `${h.toString().padStart(2, '0')}:00`,
+      kwh: parseFloat(consumedKwh.toFixed(2)),
+      kvah: parseFloat(consumedKvah.toFixed(2)),
+      avgKw: parseFloat(avgKw.toFixed(2)),
+      avgKva: parseFloat(avgKva.toFixed(2)),
+      avgPf: parseFloat(avgPf.toFixed(3)),
+      sampleCount: pts.length
+    });
+  }
+
+  return hoursList;
+}
+
+/**
  * Main: Generate Multi-Device Excel (.xlsx) Workbook with Visual Charts Plotted from Raw Logs
  */
 async function generateMultiDeviceExcelData(deviceIds, date) {
@@ -355,17 +456,28 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
     timestamp: { $gte: start, $lte: end }
   }).sort({ timestamp: 1 }).lean();
 
-  // 2. Fetch daily summaries from DailyUsage
+  // 2. Fetch daily summaries from DailyUsage (or live fallback if missing)
   const deviceSummaries = [];
   let plantKWh = 0, plantKVAh = 0, plantMaxKW = 0, plantMaxKVA = 0, pfSum = 0;
 
+  // 3. Compute Hourly Averages & Consumed kWh / kVAh per device across the 24-Hour IST period
+  const perDeviceHourly = {};
   for (const deviceId of deviceIds) {
-    const summary = await DailyUsage.findOne({ deviceId, date: start }) || {};
-    const kwh = summary.totalKWh || 0;
-    const kvah = summary.totalKVAh || 0;
-    const maxKw = summary.maxKW || 0;
-    const maxKva = summary.maxKVA || 0;
-    const avgPf = summary.avgPF || 0;
+    perDeviceHourly[deviceId] = await computeHourlyDeviceBreakdown(deviceId, date, allPoints);
+  }
+
+  for (const deviceId of deviceIds) {
+    const summary = await DailyUsage.findOne({ deviceId, date: start }).lean();
+    const hourlyTotalKwh = perDeviceHourly[deviceId].reduce((s, r) => s + r.kwh, 0);
+    const hourlyTotalKvah = perDeviceHourly[deviceId].reduce((s, r) => s + r.kvah, 0);
+    const kwh = summary ? (summary.totalKWh || 0) : hourlyTotalKwh;
+    const kvah = summary ? (summary.totalKVAh || 0) : hourlyTotalKvah;
+    const maxKw = summary ? (summary.maxKW || 0) : Math.max(0, ...allPoints.filter(p => p.deviceId === deviceId).map(p => p.KW || 0));
+    const maxKva = summary ? (summary.maxKVA || 0) : Math.max(0, ...allPoints.filter(p => p.deviceId === deviceId).map(p => p.KVA || 0));
+    const devPts = allPoints.filter(p => p.deviceId === deviceId);
+    const avgPf = summary
+      ? (summary.avgPF || 0)
+      : (devPts.length > 0 ? devPts.reduce((s, p) => s + (p.PF || 0), 0) / devPts.length : 0);
 
     plantKWh += kwh;
     plantKVAh += kvah;
@@ -385,7 +497,6 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
 
   const plantAvgPF = deviceIds.length > 0 ? pfSum / deviceIds.length : 0;
 
-  // 3. Compute Hourly Averages for the 24-Hour IST period
   const hours = Array.from({ length: 24 }, (_, i) => `${i.toString().padStart(2, '0')}:00`);
   const hourlyRows = [];
   const plantHourlyKw = [];
@@ -395,24 +506,25 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
     const rowObj = { hour: `${h.toString().padStart(2, '0')}:00` };
     let hourTotalKw = 0;
     let hourTotalKva = 0;
+    let hourTotalKwh = 0;
+    let hourTotalKvah = 0;
 
     deviceIds.forEach(id => {
-      const devPts = allPoints.filter(d => d.deviceId === id && getISTHour(d.timestamp) === h);
-      if (devPts.length > 0) {
-        const avgKw = devPts.reduce((a, b) => a + (b.KW || 0), 0) / devPts.length;
-        const avgKva = devPts.reduce((a, b) => a + (b.KVA || 0), 0) / devPts.length;
-        rowObj[`${id}_kw`] = parseFloat(avgKw.toFixed(2));
-        rowObj[`${id}_kva`] = parseFloat(avgKva.toFixed(2));
-        hourTotalKw += avgKw;
-        hourTotalKva += avgKva;
-      } else {
-        rowObj[`${id}_kw`] = 0;
-        rowObj[`${id}_kva`] = 0;
-      }
+      const hRow = perDeviceHourly[id][h];
+      rowObj[`${id}_kw`] = hRow ? hRow.avgKw : 0;
+      rowObj[`${id}_kva`] = hRow ? hRow.avgKva : 0;
+      rowObj[`${id}_kwh`] = hRow ? hRow.kwh : 0;
+      rowObj[`${id}_kvah`] = hRow ? hRow.kvah : 0;
+      hourTotalKw += rowObj[`${id}_kw`];
+      hourTotalKva += rowObj[`${id}_kva`];
+      hourTotalKwh += rowObj[`${id}_kwh`];
+      hourTotalKvah += rowObj[`${id}_kvah`];
     });
 
     rowObj['total_kw'] = parseFloat(hourTotalKw.toFixed(2));
     rowObj['total_kva'] = parseFloat(hourTotalKva.toFixed(2));
+    rowObj['total_kwh'] = parseFloat(hourTotalKwh.toFixed(2));
+    rowObj['total_kvah'] = parseFloat(hourTotalKvah.toFixed(2));
     plantHourlyKw.push(rowObj['total_kw']);
     plantHourlyKva.push(rowObj['total_kva']);
 
@@ -556,10 +668,14 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
   deviceIds.forEach(id => {
     hourlyCols.push({ header: `${id} (KW)`, key: `${id}_kw`, width: 16 });
     hourlyCols.push({ header: `${id} (KVA)`, key: `${id}_kva`, width: 16 });
+    hourlyCols.push({ header: `${id} (Consumed kWh)`, key: `${id}_kwh`, width: 20 });
+    hourlyCols.push({ header: `${id} (Consumed kVAh)`, key: `${id}_kvah`, width: 20 });
   });
 
   hourlyCols.push({ header: 'Total Plant KW', key: 'total_kw', width: 18 });
   hourlyCols.push({ header: 'Total Plant KVA', key: 'total_kva', width: 18 });
+  hourlyCols.push({ header: 'Total Consumed kWh', key: 'total_kwh', width: 20 });
+  hourlyCols.push({ header: 'Total Consumed kVAh', key: 'total_kvah', width: 20 });
 
   sheet2.columns = hourlyCols;
   sheet2.getRow(1).font = { bold: true, color: { argb: 'FFFFFF' }, size: 11 };
@@ -647,6 +763,7 @@ module.exports = {
   getISTMidnight,
   getISTEndOfDay,
   formatISTDateTime,
+  computeHourlyDeviceBreakdown,
   generateMultiDeviceGraph,
   generateMultiDevicePDFReport,
   generateMultiDeviceExcelData

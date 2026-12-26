@@ -7,49 +7,73 @@ const DailyUsage = require('../models/DailyUsage');
 // Curated color palette for multiple devices in graphs & tables
 const DEVICE_COLORS = ['#2563EB', '#16A34A', '#D97706', '#9333EA', '#DC2626', '#0891B2'];
 
+const IST_OFFSET_MS = 19800000; // +05:30 IST in milliseconds
+
 /**
- * IST (Asia/Kolkata / UTC+5:30) Timezone Helpers
+ * IST (Asia/Kolkata / UTC+5:30) Zero-Allocation Timezone Helpers
  */
+function toISTDateObj(date = new Date()) {
+  const ms = date instanceof Date ? date.getTime() : new Date(date).getTime();
+  return new Date((Number.isNaN(ms) ? Date.now() : ms) + IST_OFFSET_MS);
+}
+
 function getISTHour(date) {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Kolkata',
-    hour: 'numeric',
-    hour12: false
-  });
-  return parseInt(formatter.format(new Date(date)), 10) % 24;
+  return toISTDateObj(date).getUTCHours();
+}
+
+function getISTDateString(date = new Date()) {
+  const d = toISTDateObj(date);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 function getISTMidnight(date = new Date()) {
-  const istDateStr = new Date(date).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-  return new Date(`${istDateStr}T00:00:00+05:30`);
+  return new Date(`${getISTDateString(date)}T00:00:00+05:30`);
 }
 
 function getISTEndOfDay(date = new Date()) {
-  const istDateStr = new Date(date).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-  return new Date(`${istDateStr}T23:59:59.999+05:30`);
+  return new Date(`${getISTDateString(date)}T23:59:59.999+05:30`);
 }
 
 function formatISTDateTime(date) {
-  return new Date(date).toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  });
+  const d = toISTDateObj(date);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = d.getUTCFullYear();
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const min = String(d.getUTCMinutes()).padStart(2, '0');
+  const ss = String(d.getUTCSeconds()).padStart(2, '0');
+  return `${dd}/${mm}/${yyyy}, ${hh}:${min}:${ss}`;
 }
 
 /**
- * Helper: Generate Active Power (KW) 24-Hour Load Profile Chart from Raw Data
+ * Build O(N) hourly buckets per deviceId once so charts & breakdown never re-scan arrays
  */
-async function generateActivePowerChart(deviceIds, allPoints) {
+function buildHourlyBuckets(deviceIds, allPoints) {
+  const buckets = {};
+  for (const id of deviceIds) {
+    buckets[id] = Array.from({ length: 24 }, () => []);
+  }
+  for (const pt of allPoints) {
+    const devBucket = buckets[pt.deviceId];
+    if (!devBucket) continue;
+    const h = getISTHour(pt.timestamp);
+    devBucket[h].push(pt);
+  }
+  return buckets;
+}
+
+/**
+ * Helper: Generate Active Power (KW) 24-Hour Load Profile Chart from Pre-bucketed Data
+ */
+async function generateActivePowerChart(deviceIds, buckets) {
   const hours = Array.from({ length: 24 }, (_, i) => `${i.toString().padStart(2, '0')}:00`);
   const datasets = deviceIds.map((id, idx) => {
+    const devHours = buckets[id] || [];
     const data = hours.map((_, h) => {
-      const pts = allPoints.filter(p => p.deviceId === id && getISTHour(p.timestamp) === h);
+      const pts = devHours[h] || [];
       if (pts.length === 0) return 0;
       const avg = pts.reduce((sum, p) => sum + (p.KW || 0), 0) / pts.length;
       return parseFloat(avg.toFixed(2));
@@ -103,13 +127,14 @@ async function generateActivePowerChart(deviceIds, allPoints) {
 }
 
 /**
- * Helper: Generate Apparent Power (KVA) 24-Hour Demand Profile Chart from Raw Data
+ * Helper: Generate Apparent Power (KVA) 24-Hour Demand Profile Chart from Pre-bucketed Data
  */
-async function generateApparentPowerChart(deviceIds, allPoints) {
+async function generateApparentPowerChart(deviceIds, buckets) {
   const hours = Array.from({ length: 24 }, (_, i) => `${i.toString().padStart(2, '0')}:00`);
   const datasets = deviceIds.map((id, idx) => {
+    const devHours = buckets[id] || [];
     const data = hours.map((_, h) => {
-      const pts = allPoints.filter(p => p.deviceId === id && getISTHour(p.timestamp) === h);
+      const pts = devHours[h] || [];
       if (pts.length === 0) return 0;
       const avg = pts.reduce((sum, p) => sum + (p.KVA || 0), 0) / pts.length;
       return parseFloat(avg.toFixed(2));
@@ -163,13 +188,14 @@ async function generateApparentPowerChart(deviceIds, allPoints) {
 }
 
 /**
- * Helper: Generate Power Factor (PF) Stability Curve from Raw Data
+ * Helper: Generate Power Factor (PF) Stability Curve from Pre-bucketed Data
  */
-async function generatePowerFactorChart(deviceIds, allPoints) {
+async function generatePowerFactorChart(deviceIds, buckets) {
   const hours = Array.from({ length: 24 }, (_, i) => `${i.toString().padStart(2, '0')}:00`);
   const datasets = deviceIds.map((id, idx) => {
+    const devHours = buckets[id] || [];
     const data = hours.map((_, h) => {
-      const pts = allPoints.filter(p => p.deviceId === id && getISTHour(p.timestamp) === h);
+      const pts = devHours[h] || [];
       if (pts.length === 0) return 0;
       const avg = pts.reduce((sum, p) => sum + (p.PF || 0), 0) / pts.length;
       return parseFloat(avg.toFixed(3));
@@ -295,9 +321,13 @@ async function generateMultiDeviceGraph(deviceIds, date) {
   const rawData = await MeterData.find({
     deviceId: { $in: deviceIds },
     timestamp: { $gte: start, $lte: end }
-  }).sort({ timestamp: 1 }).lean();
+  })
+    .select('deviceId timestamp KW')
+    .sort({ timestamp: 1 })
+    .lean();
 
-  return await generateActivePowerChart(deviceIds, rawData);
+  const buckets = buildHourlyBuckets(deviceIds, rawData);
+  return await generateActivePowerChart(deviceIds, buckets);
 }
 
 /**
@@ -349,27 +379,29 @@ async function generateMultiDevicePDFReport(deviceSummaries, dateStr, chartBuffe
 /**
  * Shared Helper: Compute 24-hour IST breakdown (avg KW/KVA/PF + consumed KWh/KVAh deltas per hour)
  */
-async function computeHourlyDeviceBreakdown(deviceId, date, preloadedPoints = null) {
+async function computeHourlyDeviceBreakdown(deviceId, date, preloadedHourBuckets = null) {
   const start = getISTMidnight(date);
   const end = getISTEndOfDay(date);
 
-  const dayPoints = preloadedPoints
-    ? preloadedPoints.filter(p => p.deviceId === deviceId)
-    : await MeterData.find({
-        deviceId,
-        timestamp: { $gte: start, $lte: end }
-      })
-        .select('timestamp KW KVA PF KWH KVAH')
-        .sort({ timestamp: 1 })
-        .lean();
+  let hourBuckets = preloadedHourBuckets;
+  if (!hourBuckets) {
+    const dayPoints = await MeterData.find({
+      deviceId,
+      timestamp: { $gte: start, $lte: end }
+    })
+      .select('deviceId timestamp KW KVA PF KWH KVAH -_id')
+      .sort({ timestamp: 1 })
+      .lean();
+    hourBuckets = buildHourlyBuckets([deviceId], dayPoints)[deviceId];
+  }
 
   const [prevKwhDoc, prevKvahDoc] = await Promise.all([
     MeterData.findOne({ deviceId, timestamp: { $lt: start }, KWH: { $gt: 0 } })
-      .select('KWH')
+      .select('KWH -_id')
       .sort({ timestamp: -1 })
       .lean(),
     MeterData.findOne({ deviceId, timestamp: { $lt: start }, KVAH: { $gt: 0 } })
-      .select('KVAH')
+      .select('KVAH -_id')
       .sort({ timestamp: -1 })
       .lean()
   ]);
@@ -379,7 +411,7 @@ async function computeHourlyDeviceBreakdown(deviceId, date, preloadedPoints = nu
 
   const hoursList = [];
   for (let h = 0; h < 24; h++) {
-    const pts = dayPoints.filter(d => getISTHour(d.timestamp) === h);
+    const pts = hourBuckets[h] || [];
     let avgKw = 0;
     let avgKva = 0;
     let avgPf = 0;
@@ -448,13 +480,18 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
   // Compute exact IST Day Boundaries
   const start = getISTMidnight(date);
   const end = getISTEndOfDay(date);
-  const dateStr = new Date(date).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const dateStr = getISTDateString(date);
 
-  // 1. Fetch all raw logs for the target devices & date range
+  // 1. Fetch only needed fields for the target devices & date range (fast & low RAM)
   const allPoints = await MeterData.find({
     deviceId: { $in: deviceIds },
     timestamp: { $gte: start, $lte: end }
-  }).sort({ timestamp: 1 }).lean();
+  })
+    .select('deviceId timestamp KW KVA PF KWH KVAH V1N V2N V3N I1 I2 I3 Freq -_id')
+    .sort({ timestamp: 1 })
+    .lean();
+
+  const buckets = buildHourlyBuckets(deviceIds, allPoints);
 
   // 2. Fetch daily summaries from DailyUsage (or live fallback if missing)
   const deviceSummaries = [];
@@ -463,18 +500,18 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
   // 3. Compute Hourly Averages & Consumed kWh / kVAh per device across the 24-Hour IST period
   const perDeviceHourly = {};
   for (const deviceId of deviceIds) {
-    perDeviceHourly[deviceId] = await computeHourlyDeviceBreakdown(deviceId, date, allPoints);
+    perDeviceHourly[deviceId] = await computeHourlyDeviceBreakdown(deviceId, date, buckets[deviceId]);
   }
 
   for (const deviceId of deviceIds) {
     const summary = await DailyUsage.findOne({ deviceId, date: start }).lean();
     const hourlyTotalKwh = perDeviceHourly[deviceId].reduce((s, r) => s + r.kwh, 0);
     const hourlyTotalKvah = perDeviceHourly[deviceId].reduce((s, r) => s + r.kvah, 0);
+    const devPts = (buckets[deviceId] || []).flat();
     const kwh = summary ? (summary.totalKWh || 0) : hourlyTotalKwh;
     const kvah = summary ? (summary.totalKVAh || 0) : hourlyTotalKvah;
-    const maxKw = summary ? (summary.maxKW || 0) : Math.max(0, ...allPoints.filter(p => p.deviceId === deviceId).map(p => p.KW || 0));
-    const maxKva = summary ? (summary.maxKVA || 0) : Math.max(0, ...allPoints.filter(p => p.deviceId === deviceId).map(p => p.KVA || 0));
-    const devPts = allPoints.filter(p => p.deviceId === deviceId);
+    const maxKw = summary ? (summary.maxKW || 0) : (devPts.length > 0 ? Math.max(...devPts.map(p => p.KW || 0)) : 0);
+    const maxKva = summary ? (summary.maxKVA || 0) : (devPts.length > 0 ? Math.max(...devPts.map(p => p.KVA || 0)) : 0);
     const avgPf = summary
       ? (summary.avgPF || 0)
       : (devPts.length > 0 ? devPts.reduce((s, p) => s + (p.PF || 0), 0) / devPts.length : 0);
@@ -531,11 +568,11 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
     hourlyRows.push(rowObj);
   }
 
-  // 4. Generate High-Resolution Chart Images from the Raw Logs Data
+  // 4. Generate High-Resolution Chart Images from Pre-bucketed Data
   const [kwChartBuf, kvaChartBuf, pfChartBuf, compChartBuf] = await Promise.all([
-    generateActivePowerChart(deviceIds, allPoints),
-    generateApparentPowerChart(deviceIds, allPoints),
-    generatePowerFactorChart(deviceIds, allPoints),
+    generateActivePowerChart(deviceIds, buckets),
+    generateApparentPowerChart(deviceIds, buckets),
+    generatePowerFactorChart(deviceIds, buckets),
     generatePlantDemandComparisonChart(hours, plantHourlyKw, plantHourlyKva)
   ]);
 
@@ -711,7 +748,11 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
   sheet3.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: '334155' } };
   sheet3.getRow(1).alignment = { vertical: 'middle', horizontal: 'center' };
 
-  allPoints.forEach(r => {
+  // Sample Raw Logs cleanly (max ~450 rows total) so Excel stays lightweight on t2.small
+  const MAX_RAW_ROWS = 450;
+  const rawStep = allPoints.length > MAX_RAW_ROWS ? Math.ceil(allPoints.length / MAX_RAW_ROWS) : 1;
+  for (let i = 0; i < allPoints.length; i += rawStep) {
+    const r = allPoints[i];
     sheet3.addRow({
       deviceId: r.deviceId,
       timestamp: formatISTDateTime(r.timestamp),
@@ -727,31 +768,6 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
       i2: r.I2 || 0,
       i3: r.I3 || 0,
       freq: r.Freq || 50
-    });
-  });
-
-  // Plot the graphs directly in the Raw Logs sheet alongside the raw columns
-  if (kwChartBuf) {
-    const rawKwImgId = workbook.addImage({ buffer: kwChartBuf, extension: 'png' });
-    sheet3.addImage(rawKwImgId, {
-      tl: { col: 15, row: 1 },
-      ext: { width: 700, height: 320 }
-    });
-  }
-
-  if (pfChartBuf) {
-    const rawPfImgId = workbook.addImage({ buffer: pfChartBuf, extension: 'png' });
-    sheet3.addImage(rawPfImgId, {
-      tl: { col: 15, row: 18 },
-      ext: { width: 700, height: 320 }
-    });
-  }
-
-  if (kvaChartBuf) {
-    const rawKvaImgId = workbook.addImage({ buffer: kvaChartBuf, extension: 'png' });
-    sheet3.addImage(rawKvaImgId, {
-      tl: { col: 15, row: 35 },
-      ext: { width: 700, height: 320 }
     });
   }
 

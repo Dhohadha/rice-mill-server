@@ -58,10 +58,20 @@ async function sendMail({ to, subject, html, attachments }) {
   }
 }
 
+let isEmailExportRunning = false;
+
 /**
  * Main function: Generates Excel reports with embedded graphs and emails them to user
  */
 async function processDailyEmailExport(userEmail, date, forceSend = false, requestedDeviceId = null) {
+  if (isEmailExportRunning) {
+    return {
+      success: false,
+      reason: 'An email export is already in progress. Please wait a few seconds and try again.'
+    };
+  }
+  isEmailExportRunning = true;
+  try {
   const normalizedEmail = String(userEmail || '').trim().toLowerCase();
   const settings = await UserSettings.findOne({
     userEmail: { $in: [userEmail, normalizedEmail] }
@@ -328,6 +338,9 @@ async function processDailyEmailExport(userEmail, date, forceSend = false, reque
       reason: emailResult.reason,
       message: `Email sending failed: ${emailResult.reason}`
     };
+  }
+  } finally {
+    isEmailExportRunning = false;
   }
 }
 

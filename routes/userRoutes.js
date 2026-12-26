@@ -331,10 +331,20 @@ router.get('/', async (req, res) => {
       if (ownerObj.assignedDevices && ownerObj.assignedDevices.length > 0) {
         const devicesMeta = await Device.find({ deviceId: { $in: ownerObj.assignedDevices } });
         const devMap = {};
-        devicesMeta.forEach(d => { devMap[d.deviceId] = d.capacitorCount !== undefined ? d.capacitorCount : 10; });
+        devicesMeta.forEach(d => {
+          devMap[d.deviceId] = {
+            deviceName: d.deviceName || 'Rice Mill',
+            capacitorCount: d.capacitorCount !== undefined ? d.capacitorCount : 10,
+            isActive: d.isActive !== undefined ? d.isActive : true,
+            deviceType: d.deviceType || 'EMS'
+          };
+        });
         ownerObj.deviceConfigs = ownerObj.assignedDevices.map(id => ({
           deviceId: id,
-          capacitorCount: devMap[id] !== undefined ? devMap[id] : 10
+          deviceName: devMap[id] ? devMap[id].deviceName : 'Rice Mill',
+          capacitorCount: devMap[id] ? devMap[id].capacitorCount : 10,
+          isActive: devMap[id] ? devMap[id].isActive : true,
+          deviceType: devMap[id] ? devMap[id].deviceType : 'EMS'
         }));
       } else {
         ownerObj.deviceConfigs = [];

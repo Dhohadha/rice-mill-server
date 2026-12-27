@@ -525,6 +525,28 @@ async function closeActiveBreachesForDevice(targetDeviceId, stopTime) {
   }
 }
 
+function resolveMeterSettings(settings, deviceId) {
+  const base = {
+    cmdLimit: settings && settings.cmdLimit != null ? Number(settings.cmdLimit) : 150,
+    cmdMaxGauge: settings && settings.cmdMaxGauge != null ? Number(settings.cmdMaxGauge) : 250,
+    powerLimit: settings && settings.powerLimit != null ? Number(settings.powerLimit) : 150,
+    powerMaxGauge: settings && settings.powerMaxGauge != null ? Number(settings.powerMaxGauge) : 250,
+    pfLimit: settings && settings.pfLimit != null ? Number(settings.pfLimit) : 0.85,
+  };
+  if (!deviceId || !settings || !settings.meterLimits) return base;
+  const perMeter = settings.meterLimits instanceof Map
+    ? settings.meterLimits.get(deviceId)
+    : settings.meterLimits[deviceId];
+  if (!perMeter) return base;
+  return {
+    cmdLimit: perMeter.cmdLimit != null ? Number(perMeter.cmdLimit) : base.cmdLimit,
+    cmdMaxGauge: perMeter.cmdMaxGauge != null ? Number(perMeter.cmdMaxGauge) : base.cmdMaxGauge,
+    powerLimit: perMeter.powerLimit != null ? Number(perMeter.powerLimit) : base.powerLimit,
+    powerMaxGauge: perMeter.powerMaxGauge != null ? Number(perMeter.powerMaxGauge) : base.powerMaxGauge,
+    pfLimit: perMeter.pfLimit != null ? Number(perMeter.pfLimit) : base.pfLimit,
+  };
+}
+
 async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPayload) {
   const usersWithAccess = await getUsersWithDeviceCached(baseDeviceId);
   const displayLabel = getDisplayDeviceLabel(targetDeviceId);
@@ -535,13 +557,14 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
   for (const user of usersWithAccess) {
     const normalizedEmail = user.email.toLowerCase();
     const settings = await getUserSettingsCached(user.email);
+    const meterSettings = resolveMeterSettings(settings, targetDeviceId);
 
     const pfVal = targetPayload.PF != null ? Number(targetPayload.PF) : null;
-    const pfLimitVal = (settings && settings.pfLimit != null) ? Number(settings.pfLimit) : null;
+    const pfLimitVal = meterSettings.pfLimit;
     const kvaVal = targetPayload.KVA != null ? Number(targetPayload.KVA) : null;
     const kwVal = targetPayload.KW != null ? Number(targetPayload.KW) : null;
-    const cmdLimitVal = (settings && settings.cmdLimit != null) ? Number(settings.cmdLimit) : null;
-    const powerLimitVal = (settings && settings.powerLimit != null) ? Number(settings.powerLimit) : null;
+    const cmdLimitVal = meterSettings.cmdLimit;
+    const powerLimitVal = meterSettings.powerLimit;
 
     const alertsToCheck = [
       {
@@ -1463,17 +1486,20 @@ app.get('/api/settings', verifyToken, async (req, res) => {
   } catch(err) { res.status(500).json({ error: err.message }); }
 });
 
-// Update User Settings
+// Update User Settings (supports per-meter limits when deviceId is provided)
 app.post('/api/settings', verifyToken, async (req, res) => {
   try {
     const userEmail = req.user.email;
-    const { cmdLimit, cmdMaxGauge, powerLimit, powerMaxGauge, pfLimit } = req.body;
+    const { deviceId, cmdLimit, cmdMaxGauge, powerLimit, powerMaxGauge, pfLimit } = req.body;
+    const prefix = (typeof deviceId === 'string' && deviceId.trim().length > 0)
+      ? `meterLimits.${deviceId.trim()}.`
+      : '';
     const updates = {};
-    if (cmdLimit !== undefined) updates.cmdLimit = cmdLimit;
-    if (cmdMaxGauge !== undefined) updates.cmdMaxGauge = cmdMaxGauge;
-    if (powerLimit !== undefined) updates.powerLimit = powerLimit;
-    if (powerMaxGauge !== undefined) updates.powerMaxGauge = powerMaxGauge;
-    if (pfLimit !== undefined) updates.pfLimit = pfLimit;
+    if (cmdLimit !== undefined) updates[`${prefix}cmdLimit`] = cmdLimit;
+    if (cmdMaxGauge !== undefined) updates[`${prefix}cmdMaxGauge`] = cmdMaxGauge;
+    if (powerLimit !== undefined) updates[`${prefix}powerLimit`] = powerLimit;
+    if (powerMaxGauge !== undefined) updates[`${prefix}powerMaxGauge`] = powerMaxGauge;
+    if (pfLimit !== undefined) updates[`${prefix}pfLimit`] = pfLimit;
 
     const settings = await UserSettings.findOneAndUpdate(
       { userEmail },

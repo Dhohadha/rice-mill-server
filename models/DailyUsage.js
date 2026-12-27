@@ -1,5 +1,16 @@
 const mongoose = require('mongoose');
 
+const hourlyEntrySchema = new mongoose.Schema({
+  hour: { type: Number, required: true },
+  label: { type: String, required: true },
+  kwh: { type: Number, default: 0 },
+  kvah: { type: Number, default: 0 },
+  avgKw: { type: Number, default: 0 },
+  avgKva: { type: Number, default: 0 },
+  avgPf: { type: Number, default: 0 },
+  sampleCount: { type: Number, default: 0 }
+}, { _id: false });
+
 const dailyUsageSchema = new mongoose.Schema({
   date: { type: Date, required: true }, // Set to the start of the day (00:00:00)
   deviceId: { type: String, required: true },
@@ -17,6 +28,7 @@ const dailyUsageSchema = new mongoose.Schema({
   minKWTime: { type: Date },
   
   avgPF: { type: Number, default: 0 },
+  hourlyBreakdown: { type: [hourlyEntrySchema], default: [] },
   
   createdAt: { type: Date, default: Date.now }
 });

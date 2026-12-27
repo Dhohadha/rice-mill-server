@@ -1263,6 +1263,7 @@ cron.schedule('0 0 * * *', async () => {
         const minKVA = await getDayExtreme('KVA', 1, true);
         const maxKW = await getDayExtreme('KW', -1);
         const minKW = await getDayExtreme('KW', 1, true);
+        const hourlyBreakdown = await computeHourlyDeviceBreakdown(deviceId, yesterday);
 
         await DailyUsage.updateOne(
           { date: yesterday, deviceId },
@@ -1277,7 +1278,8 @@ cron.schedule('0 0 * * *', async () => {
             maxKWTime: maxKW ? maxKW.timestamp : null,
             minKW: minKW ? minKW.KW : 0,
             minKWTime: minKW ? minKW.timestamp : null,
-            avgPF: (stats.length > 0) ? (stats[0].avgPF || 0) : 0
+            avgPF: (stats.length > 0) ? (stats[0].avgPF || 0) : 0,
+            hourlyBreakdown
           },
           { upsert: true }
         );
@@ -1896,9 +1898,32 @@ app.get('/api/analysis/hourly-usage', async (req, res) => {
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
 
     const targetDate = date ? getISTMidnight(date) : getISTMidnight(new Date());
+    const todayStart = getISTMidnight(new Date());
     const dateKey = new Date(targetDate).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
     const hourly = await getCached(`hourly:${deviceId}:${dateKey}`, 30000, async () => {
+      // Past days: serve permanently stored hourlyBreakdown from DailyUsage when available
+      if (targetDate < todayStart) {
+        const saved = await DailyUsage.findOne({ deviceId, date: targetDate })
+          .select('hourlyBreakdown')
+          .lean();
+        if (saved && Array.isArray(saved.hourlyBreakdown) && saved.hourlyBreakdown.length > 0) {
+          return saved.hourlyBreakdown;
+        }
+        // Fallback: compute from raw MeterData if still within 48h retention and archive permanently
+        const computed = await computeHourlyDeviceBreakdown(deviceId, targetDate);
+        const hasData = computed.some((r) => (r.sampleCount || 0) > 0 || (r.kwh || 0) > 0 || (r.kvah || 0) > 0);
+        if (hasData) {
+          await DailyUsage.updateOne(
+            { deviceId, date: targetDate },
+            { $set: { hourlyBreakdown: computed } },
+            { upsert: true }
+          );
+        }
+        return computed;
+      }
+
+      // Today: compute live from MeterData
       return await computeHourlyDeviceBreakdown(deviceId, targetDate);
     });
 

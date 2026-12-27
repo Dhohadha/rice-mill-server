@@ -248,6 +248,20 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
         console.log(`🔧 Normalized ${m2FixedTotal} unscaled Meter 2 Wh/VAh entries to kWh/kVAh`);
       }
 
+      // Remove early mixed /1000 transition records for MS device 864180055652585 (<100000) so deltas stay consistent
+      const msMixedCleanup = await MeterData.deleteMany({
+        deviceId: '864180055652585',
+        $or: [
+          { KWH: { $lt: 100000 } },
+          { KVAH: { $lt: 100000 } },
+          { KWH: null },
+          { KVAH: null }
+        ]
+      });
+      if (msMixedCleanup.deletedCount > 0) {
+        console.log(`🧹 Cleaned up ${msMixedCleanup.deletedCount} mixed-scale MS transition records for 864180055652585`);
+      }
+
       // Repair records previously stored +5h30m ahead when EC2 UTC parsed naive IST timestamps as UTC
       const futureCutoff = new Date(Date.now() + 2 * 60 * 1000);
       const futureDocs = await MeterData.find({ timestamp: { $gt: futureCutoff } })
@@ -723,10 +737,25 @@ mqttClient.on('message', async (topic, message) => {
       try {
         payload = JSON.parse(rawStr);
       } catch (parseErr) {
-        if (rawStr === '226' || rawStr.includes('226')) {
+        if (rawStr.startsWith('{')) {
+          // Recover truncated device JSON payloads (e.g., 512-byte MQTT firmware buffer cutoff)
+          let candidate = rawStr;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const lastComma = candidate.lastIndexOf(',');
+            if (lastComma <= 0) break;
+            candidate = candidate.slice(0, lastComma).trimEnd();
+            try {
+              payload = JSON.parse(`${candidate}}`);
+              break;
+            } catch (_) {
+              // Keep trimming back to the last complete key:value pair
+            }
+          }
+          if (!payload) return;
+        } else if (rawStr === '226' || /^error\s*[:=]?\s*226$/i.test(rawStr)) {
           payload = { status: 'error', error: 226 };
         } else {
-          return; // Ignore empty or invalid JSON payloads
+          return; // Ignore empty or invalid non-JSON payloads
         }
       }
 
@@ -873,27 +902,25 @@ mqttClient.on('message', async (topic, message) => {
         if (payload.KVAR_Y !== undefined) payload.KVAR_Y = Number(payload.KVAR_Y) / 1000;
         if (payload.KVAR_B !== undefined) payload.KVAR_B = Number(payload.KVAR_B) / 1000;
 
-        // MS reports energy registers in Wh / VAh / VArh; divide by 1000 for kWh / kVAh / kVArh
-        if (payload.ImportWh !== undefined) payload.ImportWh = Number(payload.ImportWh) / 1000;
-        if (payload.ExportWh !== undefined) payload.ExportWh = Number(payload.ExportWh) / 1000;
-        if (payload.NetWh !== undefined) payload.NetWh = Number(payload.NetWh) / 1000;
-        if (payload.ImportVAh !== undefined) payload.ImportVAh = Number(payload.ImportVAh) / 1000;
-        if (payload.ExportVAh !== undefined) payload.ExportVAh = Number(payload.ExportVAh) / 1000;
-        if (payload.ImportVArh !== undefined) payload.ImportVArh = Number(payload.ImportVArh) / 1000;
-        if (payload.ExportVArh !== undefined) payload.ExportVArh = Number(payload.ExportVArh) / 1000;
-        if (payload.ForwardedWh !== undefined) payload.ForwardedWh = Number(payload.ForwardedWh) / 1000;
-        if (payload.ForwardedVAh !== undefined) payload.ForwardedVAh = Number(payload.ForwardedVAh) / 1000;
-        if (payload.LagVArh !== undefined) payload.LagVArh = Number(payload.LagVArh) / 1000;
+        // MS energy registers are already in kWh / kVAh / kVArh (no /1000 needed)
+        if (payload.ImportWh !== undefined) payload.ImportWh = Number(payload.ImportWh);
+        if (payload.ExportWh !== undefined) payload.ExportWh = Number(payload.ExportWh);
+        if (payload.NetWh !== undefined) payload.NetWh = Number(payload.NetWh);
+        if (payload.ImportVAh !== undefined) payload.ImportVAh = Number(payload.ImportVAh);
+        if (payload.ExportVAh !== undefined) payload.ExportVAh = Number(payload.ExportVAh);
+        if (payload.ImportVArh !== undefined) payload.ImportVArh = Number(payload.ImportVArh);
+        if (payload.ExportVArh !== undefined) payload.ExportVArh = Number(payload.ExportVArh);
+        if (payload.ForwardedWh !== undefined) payload.ForwardedWh = Number(payload.ForwardedWh);
+        if (payload.ForwardedVAh !== undefined) payload.ForwardedVAh = Number(payload.ForwardedVAh);
+        if (payload.LagVArh !== undefined) payload.LagVArh = Number(payload.LagVArh);
 
-        const impKwh = Number(payload.ImportWh || 0);
-        const expKwh = Number(payload.ExportWh || 0);
-        const fwdKwh = Number(payload.ForwardedWh || 0);
-        payload.KWH = (impKwh > 0 || expKwh > 0) ? (impKwh + expKwh) : fwdKwh;
-
-        const impKvah = Number(payload.ImportVAh || 0);
-        const expKvah = Number(payload.ExportVAh || 0);
-        const fwdKvah = Number(payload.ForwardedVAh || 0);
-        payload.KVAH = (impKvah > 0 || expKvah > 0) ? (impKvah + expKvah) : fwdKvah;
+        // Use ExportWh / ExportVAh for MS consumed energy & power calculations
+        payload.KWH = payload.ExportWh !== undefined
+          ? Number(payload.ExportWh)
+          : (payload.ForwardedWh !== undefined ? Number(payload.ForwardedWh) : Number(payload.ImportWh || 0));
+        payload.KVAH = payload.ExportVAh !== undefined
+          ? Number(payload.ExportVAh)
+          : (payload.ForwardedVAh !== undefined ? Number(payload.ForwardedVAh) : Number(payload.ImportVAh || 0));
       } else {
         if (payload.ImportWh !== undefined) {
           payload.KWH = payload.ImportWh;

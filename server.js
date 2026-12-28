@@ -29,7 +29,7 @@ const admin = require('firebase-admin');
 const userRoutes = require('./routes/userRoutes');
 const emailReportRoutes = require('./routes/emailReportRoutes');
 const { processDailyEmailExport } = require('./services/emailService');
-const { computeHourlyDeviceBreakdown } = require('./services/reportService');
+const { computeHourlyDeviceBreakdown, computeHalfHourSnapshots } = require('./services/reportService');
 const { verifyToken } = require('./middleware/auth');
 
 // IST Timezone Utilities (Asia/Kolkata / UTC+5:30)
@@ -1264,7 +1264,7 @@ cron.schedule('0 0 * * *', async () => {
         const maxKW = await getDayExtreme('KW', -1);
         const minKW = await getDayExtreme('KW', 1, true);
         const hourlyBreakdown = await computeHourlyDeviceBreakdown(deviceId, yesterday);
-        const halfHourSnapshots = await reportService.computeHalfHourSnapshots(deviceId, yesterday);
+        const halfHourSnapshots = await computeHalfHourSnapshots(deviceId, yesterday);
 
         await DailyUsage.updateOne(
           { date: yesterday, deviceId },
@@ -2116,7 +2116,7 @@ app.get('/api/analysis/time-range-usage', async (req, res) => {
     let snapshots = saved && Array.isArray(saved.halfHourSnapshots) ? saved.halfHourSnapshots : [];
 
     if (snapshots.length === 0) {
-      snapshots = await reportService.computeHalfHourSnapshots(deviceId, targetDate);
+      snapshots = await computeHalfHourSnapshots(deviceId, targetDate);
       if (snapshots.length > 0) {
         await DailyUsage.updateOne(
           { deviceId, date: targetDate },

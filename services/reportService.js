@@ -196,8 +196,9 @@ async function generatePowerFactorChart(deviceIds, buckets) {
     const devHours = buckets[id] || [];
     const data = hours.map((_, h) => {
       const pts = devHours[h] || [];
-      if (pts.length === 0) return 0;
-      const avg = pts.reduce((sum, p) => sum + (p.PF || 0), 0) / pts.length;
+      const validPfs = pts.map((p) => Number(p.PF || 0)).filter((pf) => pf > 0);
+      if (validPfs.length === 0) return 0;
+      const avg = validPfs.reduce((sum, pf) => sum + pf, 0) / validPfs.length;
       return parseFloat(avg.toFixed(3));
     });
     return {
@@ -421,7 +422,8 @@ async function computeHourlyDeviceBreakdown(deviceId, date, preloadedHourBuckets
     if (pts.length > 0) {
       avgKw = pts.reduce((a, b) => a + (b.KW || 0), 0) / pts.length;
       avgKva = pts.reduce((a, b) => a + (b.KVA || 0), 0) / pts.length;
-      avgPf = pts.reduce((a, b) => a + (b.PF || 0), 0) / pts.length;
+      const validPfs = pts.map((b) => Number(b.PF || 0)).filter((pf) => pf > 0);
+      avgPf = validPfs.length > 0 ? validPfs.reduce((a, b) => a + b, 0) / validPfs.length : 0;
 
       for (const pt of pts) {
         const curKwh = Number(pt.KWH || 0);
@@ -512,9 +514,10 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
     const kvah = summary ? (summary.totalKVAh || 0) : hourlyTotalKvah;
     const maxKw = summary ? (summary.maxKW || 0) : (devPts.length > 0 ? Math.max(...devPts.map(p => p.KW || 0)) : 0);
     const maxKva = summary ? (summary.maxKVA || 0) : (devPts.length > 0 ? Math.max(...devPts.map(p => p.KVA || 0)) : 0);
+    const validDevPfs = devPts.map((p) => Number(p.PF || 0)).filter((pf) => pf > 0);
     const avgPf = summary
       ? (summary.avgPF || 0)
-      : (devPts.length > 0 ? devPts.reduce((s, p) => s + (p.PF || 0), 0) / devPts.length : 0);
+      : (validDevPfs.length > 0 ? validDevPfs.reduce((s, pf) => s + pf, 0) / validDevPfs.length : 0);
 
     plantKWh += kwh;
     plantKVAh += kvah;

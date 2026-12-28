@@ -915,9 +915,10 @@ mqttClient.on('message', async (topic, message) => {
         payload.PF = Number(payload.TotalPF);
       }
       if (isMsDevice) {
-        if (payload.KW_R !== undefined) payload.KW_R = Number(payload.KW_R) / 1000;
-        if (payload.KW_Y !== undefined) payload.KW_Y = Number(payload.KW_Y) / 1000;
-        if (payload.KW_B !== undefined) payload.KW_B = Number(payload.KW_B) / 1000;
+        if (payload.KW !== undefined) payload.KW = Math.abs(payload.KW);
+        if (payload.KW_R !== undefined) payload.KW_R = Math.abs(Number(payload.KW_R) / 1000);
+        if (payload.KW_Y !== undefined) payload.KW_Y = Math.abs(Number(payload.KW_Y) / 1000);
+        if (payload.KW_B !== undefined) payload.KW_B = Math.abs(Number(payload.KW_B) / 1000);
         if (payload.KVA_R !== undefined) payload.KVA_R = Number(payload.KVA_R) / 1000;
         if (payload.KVA_Y !== undefined) payload.KVA_Y = Number(payload.KVA_Y) / 1000;
         if (payload.KVA_B !== undefined) payload.KVA_B = Number(payload.KVA_B) / 1000;
@@ -1249,7 +1250,7 @@ cron.schedule('0 0 * * *', async () => {
           { $match: { deviceId, timestamp: { $gte: yesterday, $lt: todayStart } } },
           { $group: {
             _id: null,
-            avgPF: { $avg: "$PF" }
+            avgPF: { $avg: { $cond: [{ $gt: ["$PF", 0] }, "$PF", null] } }
           }}
         ]);
 
@@ -1322,7 +1323,7 @@ async function calculateHistoricalDayStats(deviceId, date) {
     { $match: { deviceId, timestamp: { $gte: start, $lte: end } } },
     { $group: {
       _id: null,
-      avgPF: { $avg: "$PF" },
+      avgPF: { $avg: { $cond: [{ $gt: ["$PF", 0] }, "$PF", null] } },
       maxKVA: { $max: "$KVA" },
       minKVA: { $min: { $cond: [{ $gt: ["$KVA", 0] }, "$KVA", 700000] } },
       maxKW: { $max: "$KW" },
@@ -2180,7 +2181,7 @@ app.get('/api/analysis/period-stats', async (req, res) => {
         { $match: { deviceId, timestamp: { $gte: todayStart, $lte: end } } },
         { $group: {
           _id: null,
-          avgPF: { $avg: "$PF" },
+          avgPF: { $avg: { $cond: [{ $gt: ["$PF", 0] }, "$PF", null] } },
           maxKVA: { $max: "$KVA" },
           minKVA: { $min: { $cond: [{ $gt: ["$KVA", 0] }, "$KVA", 700000] } }, // Use large fallback for min
           maxKW: { $max: "$KW" },
@@ -2234,11 +2235,12 @@ app.get('/api/analysis/period-stats', async (req, res) => {
     const kwMax = findGlobalMax('maxKW', 'maxKWTime', todayStats?.maxKW, todayStats?.maxKWRec?.timestamp);
     const kwMin = findGlobalMin('minKW', 'minKWTime', todayStats?.minKW, todayStats?.minKWRec?.timestamp);
 
-    // PF Avg
-    let totalPF = historicalUsages.reduce((sum, u) => sum + (u.avgPF || 0), 0);
-    let countPF = historicalUsages.length;
-    if (todayStats) {
-      totalPF += (todayStats.avgPF || 0);
+    // PF Avg (ignore <= 0 / negative PF)
+    const validHistoricalPfs = historicalUsages.map((u) => u.avgPF || 0).filter((pf) => pf > 0);
+    let totalPF = validHistoricalPfs.reduce((sum, pf) => sum + pf, 0);
+    let countPF = validHistoricalPfs.length;
+    if (todayStats && (todayStats.avgPF || 0) > 0) {
+      totalPF += todayStats.avgPF;
       countPF += 1;
     }
     const globalAvgPF = countPF > 0 ? totalPF / countPF : 0;
@@ -2312,8 +2314,10 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
           globalMinKWTime = s.minKWTime;
         }
 
-        globalAvgPF += (s.avgPF || 0);
-        pfCount++;
+        if ((s.avgPF || 0) > 0) {
+          globalAvgPF += s.avgPF;
+          pfCount++;
+        }
       }
       
       // Live Today
@@ -2327,7 +2331,7 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
             minKVA: { $min: { $cond: [{ $gt: ["$KVA", 0] }, "$KVA", 700000] } },
             maxKW: { $max: "$KW" }, 
             minKW: { $min: { $cond: [{ $gt: ["$KW", 0] }, "$KW", 700000] } },
-            avgPF: { $avg: "$PF" } 
+            avgPF: { $avg: { $cond: [{ $gt: ["$PF", 0] }, "$PF", null] } } 
         } }
       ]);
 
@@ -2362,8 +2366,10 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
           globalMinKWTime = rec ? rec.timestamp : new Date();
         }
 
-        globalAvgPF += (live.avgPF || 0);
-        pfCount++;
+        if ((live.avgPF || 0) > 0) {
+          globalAvgPF += live.avgPF;
+          pfCount++;
+        }
       }
     }
 
@@ -2462,7 +2468,7 @@ app.get('/api/analysis/monthly-usage', async (req, res) => {
         totalKVAh: { $sum: "$totalKVAh" },
         maxKVA: { $max: "$maxKVA" },
         maxKW: { $max: "$maxKW" },
-        avgPF: { $avg: "$avgPF" }
+        avgPF: { $avg: { $cond: [{ $gt: ["$avgPF", 0] }, "$avgPF", null] } }
       }},
       { $sort: { "_id.year": -1, "_id.month": -1 } }
     ]);
@@ -2495,7 +2501,7 @@ app.get('/api/analysis/monthly-usage', async (req, res) => {
       { $match: { deviceId, timestamp: { $gte: todayStart } } },
       { $group: {
         _id: null,
-        avgPF: { $avg: "$PF" },
+        avgPF: { $avg: { $cond: [{ $gt: ["$PF", 0] }, "$PF", null] } },
         maxKVA: { $max: "$KVA" },
         maxKW: { $max: "$KW" }
       }}
@@ -2511,12 +2517,14 @@ app.get('/api/analysis/monthly-usage', async (req, res) => {
       if (todayMaxKVA > currentMonthEntry.maxKVA) currentMonthEntry.maxKVA = todayMaxKVA;
       if (todayMaxKW > currentMonthEntry.maxKW) currentMonthEntry.maxKW = todayMaxKW;
       
-      // Recompute simple average PF for current month:
+      // Recompute simple average PF for current month (ignore <= 0 / negative PF):
       const startOfMonth = getISTStartOfMonth(now);
       const thisMonthDailies = await DailyUsage.find({ deviceId, date: { $gte: startOfMonth, $lt: todayStart } }).lean();
-      const totalPF = thisMonthDailies.reduce((sum, u) => sum + (u.avgPF || 0), 0) + todayAvgPF;
-      const countPF = thisMonthDailies.length + 1;
-      currentMonthEntry.avgPF = countPF > 0 ? totalPF / countPF : 0;
+      const validMonthPfs = thisMonthDailies.map((u) => u.avgPF || 0).filter((pf) => pf > 0);
+      if (todayAvgPF > 0) validMonthPfs.push(todayAvgPF);
+      currentMonthEntry.avgPF = validMonthPfs.length > 0
+        ? validMonthPfs.reduce((sum, pf) => sum + pf, 0) / validMonthPfs.length
+        : 0;
     } else {
       formattedData.unshift({
         year: currentYear,

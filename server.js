@@ -621,14 +621,14 @@ async function evaluateAndSendLimitAlerts(targetDeviceId, baseDeviceId, targetPa
           console.log(`✅ [Breach Stopped] ${key} duration=${formatBreachDuration(durationSeconds)}`);
         } else if (!checkedStaleRecoveryKeys.has(key)) {
           checkedStaleRecoveryKeys.add(key);
-          // Close any lingering active notification from before a server restart (checked once per key)
-          const lingering = await Notification.findOne({
+          // Close all lingering active notifications from before a server restart (checked once per key)
+          const lingeringDocs = await Notification.find({
             deviceId: targetDeviceId,
             type: alertCheck.type,
             userEmail: { $in: [user.email, normalizedEmail] },
             isActive: true
-          }).sort({ timestamp: -1 });
-          if (lingering) {
+          });
+          for (const lingering of lingeringDocs) {
             const start = new Date(lingering.startTime || lingering.timestamp || eventTime);
             const durationSeconds = Math.max(0, Math.round((eventTime.getTime() - start.getTime()) / 1000));
             lingering.endTime = eventTime;
@@ -1264,6 +1264,7 @@ cron.schedule('0 0 * * *', async () => {
         const maxKW = await getDayExtreme('KW', -1);
         const minKW = await getDayExtreme('KW', 1, true);
         const hourlyBreakdown = await computeHourlyDeviceBreakdown(deviceId, yesterday);
+        const halfHourSnapshots = await reportService.computeHalfHourSnapshots(deviceId, yesterday);
 
         await DailyUsage.updateOne(
           { date: yesterday, deviceId },
@@ -1279,7 +1280,8 @@ cron.schedule('0 0 * * *', async () => {
             minKW: minKW ? minKW.KW : 0,
             minKWTime: minKW ? minKW.timestamp : null,
             avgPF: (stats.length > 0) ? (stats[0].avgPF || 0) : 0,
-            hourlyBreakdown
+            hourlyBreakdown,
+            halfHourSnapshots
           },
           { upsert: true }
         );
@@ -1488,14 +1490,78 @@ app.get('/api/settings', verifyToken, async (req, res) => {
   } catch(err) { res.status(500).json({ error: err.message }); }
 });
 
+async function closeActiveBreachesOnLimitRelax(userEmail, targetDeviceId, relaxedTypes) {
+  if (!relaxedTypes || relaxedTypes.length === 0) return;
+  const normalizedEmail = userEmail.toLowerCase();
+  const now = new Date();
+
+  // Clear in-memory breach tracking for matching keys
+  for (const type of relaxedTypes) {
+    for (const key of Array.from(activeBreachSessions.keys())) {
+      if (key.startsWith(`${normalizedEmail}_`) && key.endsWith(`_${type}`)) {
+        if (!targetDeviceId || key === `${normalizedEmail}_${targetDeviceId}_${type}`) {
+          activeBreachSessions.delete(key);
+        }
+      }
+    }
+    for (const key of Array.from(breachCandidateStartTimes.keys())) {
+      if (key.startsWith(`${normalizedEmail}_`) && key.endsWith(`_${type}`)) {
+        if (!targetDeviceId || key === `${normalizedEmail}_${targetDeviceId}_${type}`) {
+          breachCandidateStartTimes.delete(key);
+        }
+      }
+    }
+    for (const key of Object.keys(consecutiveBreachCounts)) {
+      if (key.startsWith(`${normalizedEmail}_`) && key.endsWith(`_${type}`)) {
+        if (!targetDeviceId || key === `${normalizedEmail}_${targetDeviceId}_${type}`) {
+          delete consecutiveBreachCounts[key];
+        }
+      }
+    }
+    for (const key of Array.from(checkedStaleRecoveryKeys)) {
+      if (key.startsWith(`${normalizedEmail}_`) && key.endsWith(`_${type}`)) {
+        if (!targetDeviceId || key === `${normalizedEmail}_${targetDeviceId}_${type}`) {
+          checkedStaleRecoveryKeys.delete(key);
+        }
+      }
+    }
+  }
+
+  const query = {
+    userEmail: { $in: [userEmail, normalizedEmail] },
+    type: { $in: relaxedTypes },
+    isActive: true
+  };
+  if (targetDeviceId) {
+    query.deviceId = targetDeviceId;
+  }
+
+  const activeDocs = await Notification.find(query);
+  for (const doc of activeDocs) {
+    const start = new Date(doc.startTime || doc.timestamp || now);
+    doc.endTime = now;
+    doc.durationSeconds = Math.max(0, Math.round((now.getTime() - start.getTime()) / 1000));
+    doc.isActive = false;
+    await doc.save();
+  }
+  if (activeDocs.length > 0) {
+    console.log(`✅ [Limit Relaxed] Closed ${activeDocs.length} active breach(es) for ${normalizedEmail} (${relaxedTypes.join(',')})`);
+  }
+}
+
 // Update User Settings (supports per-meter limits when deviceId is provided)
 app.post('/api/settings', verifyToken, async (req, res) => {
   try {
     const userEmail = req.user.email;
     const { deviceId, cmdLimit, cmdMaxGauge, powerLimit, powerMaxGauge, pfLimit } = req.body;
-    const prefix = (typeof deviceId === 'string' && deviceId.trim().length > 0)
-      ? `meterLimits.${deviceId.trim()}.`
-      : '';
+    const targetDeviceId = (typeof deviceId === 'string' && deviceId.trim().length > 0)
+      ? deviceId.trim()
+      : null;
+
+    const prevDoc = await UserSettings.findOne({ userEmail }).lean();
+    const prevEffective = resolveMeterSettings(prevDoc, targetDeviceId);
+
+    const prefix = targetDeviceId ? `meterLimits.${targetDeviceId}.` : '';
     const updates = {};
     if (cmdLimit !== undefined) updates[`${prefix}cmdLimit`] = cmdLimit;
     if (cmdMaxGauge !== undefined) updates[`${prefix}cmdMaxGauge`] = cmdMaxGauge;
@@ -1509,6 +1575,15 @@ app.post('/api/settings', verifyToken, async (req, res) => {
       { returnDocument: 'after', upsert: true }
     ).lean();
     userSettingsCache.set(userEmail.toLowerCase(), { settings, expiresAt: Date.now() + 60 * 1000 });
+
+    const relaxedTypes = [];
+    if (cmdLimit !== undefined && Number(cmdLimit) > prevEffective.cmdLimit) relaxedTypes.push('CMD');
+    if (powerLimit !== undefined && Number(powerLimit) > prevEffective.powerLimit) relaxedTypes.push('POWER');
+    if (pfLimit !== undefined && Number(pfLimit) < prevEffective.pfLimit) relaxedTypes.push('PF');
+    if (relaxedTypes.length > 0) {
+      await closeActiveBreachesOnLimitRelax(userEmail, targetDeviceId, relaxedTypes);
+    }
+
     res.json(settings);
   } catch(err) { res.status(500).json({ error: err.message }); }
 });
@@ -1928,6 +2003,134 @@ app.get('/api/analysis/hourly-usage', async (req, res) => {
     });
 
     res.json(hourly);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 1.6 Get Consumed kVAh & kWh between two IST timings on a single day
+// Today: exact minute-level calculation from MeterData
+// Previous dates: 30-min interval calculation from permanently stored halfHourSnapshots
+app.get('/api/analysis/time-range-usage', async (req, res) => {
+  try {
+    const { deviceId, date, startTime, endTime } = req.query;
+    if (!deviceId || !startTime || !endTime) {
+      return res.status(400).json({ error: 'deviceId, startTime, and endTime are required' });
+    }
+
+    const parseTimeMins = (str) => {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(String(str).trim());
+      if (!m) return null;
+      const hh = Number(m[1]);
+      const mm = Number(m[2]);
+      if (hh === 24 && mm === 0) return 1440;
+      if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+      return hh * 60 + mm;
+    };
+
+    const startMins = parseTimeMins(startTime);
+    const endMins = parseTimeMins(endTime);
+    if (startMins === null || endMins === null || endMins <= startMins) {
+      return res.status(400).json({ error: 'Invalid time range: endTime must be after startTime' });
+    }
+
+    const targetDate = date ? getISTMidnight(date) : getISTMidnight(new Date());
+    const todayStart = getISTMidnight(new Date());
+    const isToday = targetDate.getTime() >= todayStart.getTime();
+
+    const computeDeltaFromSeries = (points) => {
+      let prevKwh = null;
+      let prevKvah = null;
+      let consumedKwh = 0;
+      let consumedKvah = 0;
+      let actualStart = null;
+      let actualEnd = null;
+
+      for (const pt of points) {
+        if (!pt) continue;
+        if (!actualStart && pt.timestamp) actualStart = pt.timestamp;
+        if (pt.timestamp) actualEnd = pt.timestamp;
+
+        const curKwh = Number(pt.KWH ?? pt.kwh ?? 0);
+        if (curKwh > 0) {
+          if (prevKwh === null) {
+            prevKwh = curKwh;
+          } else if (curKwh >= prevKwh) {
+            consumedKwh += (curKwh - prevKwh);
+            prevKwh = curKwh;
+          } else if (curKwh < prevKwh * 0.5) {
+            consumedKwh += curKwh;
+            prevKwh = curKwh;
+          }
+        }
+
+        const curKvah = Number(pt.KVAH ?? pt.kvah ?? 0);
+        if (curKvah > 0) {
+          if (prevKvah === null) {
+            prevKvah = curKvah;
+          } else if (curKvah >= prevKvah) {
+            consumedKvah += (curKvah - prevKvah);
+            prevKvah = curKvah;
+          } else if (curKvah < prevKvah * 0.5) {
+            consumedKvah += curKvah;
+            prevKvah = curKvah;
+          }
+        }
+      }
+
+      return {
+        consumedKVAh: parseFloat(consumedKvah.toFixed(2)),
+        consumedKWh: parseFloat(consumedKwh.toFixed(2)),
+        actualStart,
+        actualEnd,
+        sampleCount: points.length
+      };
+    };
+
+    if (isToday) {
+      const startTs = new Date(targetDate.getTime() + startMins * 60 * 1000);
+      const endTs = new Date(targetDate.getTime() + endMins * 60 * 1000);
+      const points = await MeterData.find({
+        deviceId,
+        timestamp: { $gte: startTs, $lte: endTs }
+      })
+        .select('timestamp KWH KVAH -_id')
+        .sort({ timestamp: 1 })
+        .lean();
+
+      const stats = computeDeltaFromSeries(points);
+      return res.json({ ...stats, startTime, endTime, source: 'live' });
+    }
+
+    // Previous date: enforce 30-min intervals and read from permanent halfHourSnapshots
+    if (startMins % 30 !== 0 || endMins % 30 !== 0) {
+      return res.status(400).json({ error: 'Previous dates support 30-minute intervals only (e.g. 07:30 to 18:30)' });
+    }
+
+    const startSlot = startMins / 30;
+    const endSlot = endMins / 30;
+
+    let saved = await DailyUsage.findOne({ deviceId, date: targetDate })
+      .select('halfHourSnapshots')
+      .lean();
+    let snapshots = saved && Array.isArray(saved.halfHourSnapshots) ? saved.halfHourSnapshots : [];
+
+    if (snapshots.length === 0) {
+      snapshots = await reportService.computeHalfHourSnapshots(deviceId, targetDate);
+      if (snapshots.length > 0) {
+        await DailyUsage.updateOne(
+          { deviceId, date: targetDate },
+          { $set: { halfHourSnapshots: snapshots } },
+          { upsert: true }
+        );
+      }
+    }
+
+    const rangeSnaps = snapshots.filter(
+      (s) => s.slot >= startSlot && s.slot <= endSlot && s.timestamp != null && (s.kvah > 0 || s.kwh > 0)
+    );
+    const stats = computeDeltaFromSeries(rangeSnaps);
+    return res.json({ ...stats, startTime, endTime, source: 'archived' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

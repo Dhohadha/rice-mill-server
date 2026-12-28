@@ -774,12 +774,82 @@ async function generateMultiDeviceExcelData(deviceIds, date) {
   return await workbook.xlsx.writeBuffer();
 }
 
+/**
+ * Compute 49 permanent 30-minute IST snapshots (00:00 .. 24:00, 2 per hour)
+ * storing cumulative KWH and KVAH at each 30-minute boundary.
+ */
+async function computeHalfHourSnapshots(deviceId, date) {
+  const start = getISTMidnight(date);
+  const end = getISTEndOfDay(date);
+  const dayPoints = await MeterData.find({
+    deviceId,
+    timestamp: { $gte: start, $lte: end }
+  })
+    .select('timestamp KWH KVAH -_id')
+    .sort({ timestamp: 1 })
+    .lean();
+
+  if (!dayPoints || dayPoints.length === 0) return [];
+
+  const startMs = start.getTime();
+  const slotMs = 30 * 60 * 1000;
+  const snapshots = [];
+  let ptIdx = 0;
+
+  for (let slot = 0; slot <= 48; slot++) {
+    const h = Math.floor(slot / 2);
+    const m = (slot % 2) * 30;
+    const label = `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
+
+    if (slot === 48) {
+      const lastPt = dayPoints[dayPoints.length - 1];
+      snapshots.push({
+        slot,
+        label,
+        timestamp: lastPt.timestamp,
+        kwh: Number(lastPt.KWH || 0),
+        kvah: Number(lastPt.KVAH || 0)
+      });
+      continue;
+    }
+
+    const windowStart = startMs + slot * slotMs;
+    const windowEnd = windowStart + slotMs;
+
+    while (ptIdx < dayPoints.length && new Date(dayPoints[ptIdx].timestamp).getTime() < windowStart) {
+      ptIdx++;
+    }
+
+    if (ptIdx < dayPoints.length && new Date(dayPoints[ptIdx].timestamp).getTime() < windowEnd) {
+      const pt = dayPoints[ptIdx];
+      snapshots.push({
+        slot,
+        label,
+        timestamp: pt.timestamp,
+        kwh: Number(pt.KWH || 0),
+        kvah: Number(pt.KVAH || 0)
+      });
+    } else {
+      snapshots.push({
+        slot,
+        label,
+        timestamp: null,
+        kwh: 0,
+        kvah: 0
+      });
+    }
+  }
+
+  return snapshots;
+}
+
 module.exports = {
   getISTHour,
   getISTMidnight,
   getISTEndOfDay,
   formatISTDateTime,
   computeHourlyDeviceBreakdown,
+  computeHalfHourSnapshots,
   generateMultiDeviceGraph,
   generateMultiDevicePDFReport,
   generateMultiDeviceExcelData

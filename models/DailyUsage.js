@@ -11,6 +11,14 @@ const hourlyEntrySchema = new mongoose.Schema({
   sampleCount: { type: Number, default: 0 }
 }, { _id: false });
 
+const halfHourSnapshotSchema = new mongoose.Schema({
+  slot: { type: Number, required: true }, // 0..48 (30-min intervals: 00:00 .. 24:00)
+  label: { type: String, required: true },
+  timestamp: { type: Date, default: null },
+  kwh: { type: Number, default: 0 },
+  kvah: { type: Number, default: 0 }
+}, { _id: false });
+
 const dailyUsageSchema = new mongoose.Schema({
   date: { type: Date, required: true }, // Set to the start of the day (00:00:00)
   deviceId: { type: String, required: true },
@@ -29,6 +37,7 @@ const dailyUsageSchema = new mongoose.Schema({
   
   avgPF: { type: Number, default: 0 },
   hourlyBreakdown: { type: [hourlyEntrySchema], default: [] },
+  halfHourSnapshots: { type: [halfHourSnapshotSchema], default: [] },
   
   createdAt: { type: Date, default: Date.now }
 });

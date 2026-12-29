@@ -255,6 +255,25 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
         console.log(`🧹 Removed ${dec27Deleted.deletedCount} inconsistent DailyUsage record(s) for 2026-12-27`);
       }
 
+      // Seed demo/illustration MS devices and assign them to users who have 864180055652585
+      const demoMsDevices = [
+        { deviceId: '864180055652585', deviceName: 'VISHNU Society', deviceType: 'MS' },
+        { deviceId: '864180055652586', deviceName: 'Dr. BV Raju Foundation', deviceType: 'MS' },
+        { deviceId: '864180055652587', deviceName: 'VISHNU Phase-4', deviceType: 'MS' },
+        { deviceId: '864180055652588', deviceName: 'VISHNU South Campus(Yenamadurru)', deviceType: 'MS' }
+      ];
+      for (const dev of demoMsDevices) {
+        await Device.updateOne(
+          { deviceId: dev.deviceId },
+          { $set: { deviceName: dev.deviceName, deviceType: dev.deviceType } },
+          { upsert: true }
+        );
+      }
+      await User.updateMany(
+        { assignedDevices: '864180055652585' },
+        { $addToSet: { assignedDevices: { $each: ['864180055652586', '864180055652587', '864180055652588'] } } }
+      );
+
       // Remove early mixed /1000 transition records for MS device 864180055652585 (<100000) so deltas stay consistent
       const msMixedCleanup = await MeterData.deleteMany({
         deviceId: '864180055652585',
@@ -315,6 +334,18 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
 // MQTT Setup
 const MQTT_BROKER = 'mqtt://13.233.76.8:1883';
 const MQTT_TOPICS = ['EMS1/data', 'EMS/+/data', 'APFC1/data', 'APFCtst/data', 'APFC/+/data', 'MS1/data', 'MS/+/data'];
+
+// Temporary demo aliasing: these 3 illustration devices mirror 864180055652585 until real hardware IDs are assigned
+const DEMO_DEVICE_ALIAS = {
+  '864180055652586': '864180055652585',
+  '864180055652587': '864180055652585',
+  '864180055652588': '864180055652585'
+};
+function resolveSourceDeviceId(deviceId) {
+  if (!deviceId) return deviceId;
+  const trimmed = String(deviceId).trim();
+  return DEMO_DEVICE_ALIAS[trimmed] || trimmed;
+}
 const mqttClient = mqtt.connect(MQTT_BROKER, {
   reconnectPeriod: 5000,
   keepalive: 60
@@ -1060,6 +1091,11 @@ mqttClient.on('message', async (topic, message) => {
 
       // Emit data over WebSockets to specific device room (Meter 1)
       io.to(payload.deviceId).emit('meterData', payload);
+      if (payload.deviceId === '864180055652585') {
+        for (const aliasId of Object.keys(DEMO_DEVICE_ALIAS)) {
+          io.to(aliasId).emit('meterData', { ...payload, deviceId: aliasId, parentDeviceId: aliasId });
+        }
+      }
 
       // Process & emit Meter 2 independent stream if dual-meter payload or existing Meter 2 went offline
       let meter2Payload = null;
@@ -1410,11 +1446,12 @@ async function calculateHistoricalDayStats(deviceId, date) {
 app.get('/api/status', async (req, res) => {
   try {
     const { deviceId } = req.query;
-    const query = deviceId ? { deviceId } : {};
+    const sourceDeviceId = resolveSourceDeviceId(deviceId);
+    const query = sourceDeviceId ? { deviceId: sourceDeviceId } : {};
     const latest = await MeterData.findOne(query).sort({ timestamp: -1 }).lean();
     if (!latest) return res.status(404).json({ error: 'No data found' });
 
-    const devId = latest.deviceId || deviceId;
+    const devId = latest.deviceId || sourceDeviceId;
     if (devId) {
       const lastOnline = lastOnlineTimes.get(devId);
       const offlineSince = offlineSinceTimes.get(devId);
@@ -1430,8 +1467,10 @@ app.get('/api/status', async (req, res) => {
         }
       }
 
-      const baseDevId = getBaseDeviceId(devId);
+      const displayId = deviceId || devId;
+      const baseDevId = getBaseDeviceId(displayId);
       const deviceDoc = await getDeviceMetaCached(baseDevId);
+      latest.deviceId = displayId;
       latest.capacitorCount = deviceDoc ? (deviceDoc.capacitorCount || 10) : 10;
       latest.deviceType = deviceDoc ? (deviceDoc.deviceType || latest.deviceType || 'EMS') : (latest.deviceType || 'EMS');
       latest.capacitors = latest.deviceType === 'MS'
@@ -1455,7 +1494,8 @@ app.get('/api/status', async (req, res) => {
 // History Data for Graph (Hour/Day breakdown)
 app.get('/api/history', async (req, res) => {
   try {
-    const { range, deviceId } = req.query; // 'hour' or 'day'
+    const { range, deviceId: rawDeviceId } = req.query; // 'hour' or 'day'
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
     const normalizedRange = range === 'hour' ? 'hour' : 'day';
     const cacheKey = `history:${deviceId || 'all'}:${normalizedRange}`;
 
@@ -1771,8 +1811,9 @@ app.post(['/api/test-notification', '/api/test-notification-by-email'], async (r
 // Get Daily Usage for total calculation (multi-device support)
 app.get('/api/daily-usage', async (req, res) => {
   try {
-    const { fromDate, deviceId } = req.query; 
-    if (!fromDate || !deviceId) return res.status(400).json({ error: 'fromDate and deviceId are required' });
+    const { fromDate, deviceId: rawDeviceId } = req.query; 
+    if (!fromDate || !rawDeviceId) return res.status(400).json({ error: 'fromDate and deviceId are required' });
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const start = getISTMidnight(fromDate);
     
@@ -1899,8 +1940,9 @@ async function calculateTodayKvaConsumption(deviceId) {
 // Get Today's Consumption (Midnight to Now)
 app.get('/api/today-usage', async (req, res) => {
   try {
-    const { deviceId } = req.query;
-    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const rawDeviceId = req.query.deviceId;
+    if (!rawDeviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const payload = await getCached(`today:${deviceId}`, 25000, async () => {
       const [todayConsumption, todayKvaConsumption] = await Promise.all([
@@ -1920,8 +1962,9 @@ app.get('/api/today-usage', async (req, res) => {
 // 1. Get Historical KWH Usage (up to 50 days)
 app.get('/api/analysis/historical-usage', async (req, res) => {
   try {
-    const { deviceId, days: daysCount = 7 } = req.query;
-    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const { deviceId: rawDeviceId, days: daysCount = 7 } = req.query;
+    if (!rawDeviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const limit = Math.min(parseInt(daysCount, 10) || 7, 60); // Cap at 60 days
     const results = await getCached(`hist:${deviceId}:${limit}`, 60000, async () => {
@@ -1983,8 +2026,9 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
 // 1.5 Get Hourly Consumed kWh & kVAh Breakdown for a specific day (IST)
 app.get('/api/analysis/hourly-usage', async (req, res) => {
   try {
-    const { deviceId, date } = req.query;
-    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const { deviceId: rawDeviceId, date } = req.query;
+    if (!rawDeviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const targetDate = date ? getISTMidnight(date) : getISTMidnight(new Date());
     const todayStart = getISTMidnight(new Date());
@@ -2027,10 +2071,11 @@ app.get('/api/analysis/hourly-usage', async (req, res) => {
 // Previous dates: 30-min interval calculation from permanently stored halfHourSnapshots
 app.get('/api/analysis/time-range-usage', async (req, res) => {
   try {
-    const { deviceId, date, startTime, endTime } = req.query;
-    if (!deviceId || !startTime || !endTime) {
+    const { deviceId: rawDeviceId, date, startTime, endTime } = req.query;
+    if (!rawDeviceId || !startTime || !endTime) {
       return res.status(400).json({ error: 'deviceId, startTime, and endTime are required' });
     }
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const parseTimeMins = (str) => {
       const m = /^(\d{1,2}):(\d{2})$/.exec(String(str).trim());
@@ -2294,8 +2339,9 @@ async function computeShiftsForDate(deviceId, targetDateInput, precomputedSnaps 
 // 1.7 Get MS Shift & Today Consumption Summary (8 AM-8 PM, 8 PM-8 AM, 00:00-Now IST)
 app.get('/api/analysis/ms-shift-summary', async (req, res) => {
   try {
-    const { deviceId, date } = req.query;
-    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const { deviceId: rawDeviceId, date } = req.query;
+    if (!rawDeviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const targetDate = date ? getISTMidnight(date) : getISTMidnight(new Date());
     const dateKey = new Date(targetDate).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
@@ -2313,8 +2359,9 @@ app.get('/api/analysis/ms-shift-summary', async (req, res) => {
 // 2. Get Period Max/Min Stats (KVA, KW, PF)
 app.get('/api/analysis/period-stats', async (req, res) => {
   try {
-    const { deviceId, fromDate, toDate } = req.query;
-    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const { deviceId: rawDeviceId, fromDate, toDate } = req.query;
+    if (!rawDeviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
     
     const start = fromDate ? new Date(fromDate) : getISTMidnight(new Date());
     const end = toDate ? new Date(toDate) : getISTEndOfDay(new Date());
@@ -2573,10 +2620,11 @@ app.get('/api/analysis/mixed-stats', async (req, res) => {
 // 4. Get Consumption for a specific date range
 app.get('/api/analysis/range-usage', async (req, res) => {
   try {
-    const { deviceId, fromDate, toDate } = req.query;
-    if (!deviceId || !fromDate || !toDate) {
+    const { deviceId: rawDeviceId, fromDate, toDate } = req.query;
+    if (!rawDeviceId || !fromDate || !toDate) {
       return res.status(400).json({ error: 'deviceId, fromDate, and toDate are required' });
     }
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const start = getISTMidnight(fromDate);
     const end = getISTEndOfDay(toDate);
@@ -2625,8 +2673,9 @@ app.get('/api/analysis/range-usage', async (req, res) => {
 // 5. Get Monthly Consumption
 app.get('/api/analysis/monthly-usage', async (req, res) => {
   try {
-    const { deviceId } = req.query;
-    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const { deviceId: rawDeviceId } = req.query;
+    if (!rawDeviceId) return res.status(400).json({ error: 'deviceId is required' });
+    const deviceId = resolveSourceDeviceId(rawDeviceId);
 
     const formattedData = await getCached(`monthly:${deviceId}`, 60000, async () => {
 

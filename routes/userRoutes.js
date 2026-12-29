@@ -246,14 +246,77 @@ async function getHierarchicalUser(email) {
   return userObj;
 }
 
-// Admin Route: List all known devices (with deviceName) for assignment by name or ID
+// Admin Route: List all known devices (with deviceName & assigned users) for Devices tab and assignment
 router.get('/devices/catalog', async (req, res) => {
   try {
-    const devices = await Device.find({})
-      .select('deviceId deviceName deviceType capacitorCount isActive -_id')
-      .sort({ deviceName: 1, deviceId: 1 })
-      .lean();
-    res.json(devices);
+    const [devices, users] = await Promise.all([
+      Device.find({})
+        .select('deviceId deviceName deviceType capacitorCount isActive -_id')
+        .sort({ deviceName: 1, deviceId: 1 })
+        .lean(),
+      User.find({})
+        .select('email name isSharedUser assignedDevices -_id')
+        .lean()
+    ]);
+
+    const usersByDevice = {};
+    for (const u of users) {
+      for (const rawId of (u.assignedDevices || [])) {
+        const dId = String(rawId || '').trim();
+        if (!dId) continue;
+        if (!usersByDevice[dId]) usersByDevice[dId] = [];
+        usersByDevice[dId].push({
+          email: u.email,
+          name: u.name || u.email,
+          isSharedUser: Boolean(u.isSharedUser)
+        });
+      }
+    }
+
+    const enriched = devices.map((d) => ({
+      ...d,
+      assignedUsers: usersByDevice[d.deviceId] || []
+    }));
+    res.json(enriched);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Admin Route: Update a device globally from the Devices tab
+router.put('/devices/:deviceId', async (req, res) => {
+  try {
+    const trimmedOldId = req.params.deviceId.trim();
+    const { newDeviceId, deviceName, capacitorCount, isActive, deviceType } = req.body;
+    const trimmedNewId = newDeviceId ? String(newDeviceId).trim() : trimmedOldId;
+
+    if (trimmedNewId && trimmedNewId !== trimmedOldId) {
+      await User.updateMany(
+        { assignedDevices: trimmedOldId },
+        { $set: { 'assignedDevices.$': trimmedNewId } }
+      );
+      await Device.updateMany({ deviceId: trimmedOldId }, { $set: { deviceId: trimmedNewId } });
+      const MeterData = require('../models/MeterData');
+      await MeterData.updateMany({ deviceId: trimmedOldId }, { $set: { deviceId: trimmedNewId } });
+      const DailyUsage = require('../models/DailyUsage');
+      await DailyUsage.updateMany({ deviceId: trimmedOldId }, { $set: { deviceId: trimmedNewId } });
+      const CapacitorState = require('../models/CapacitorState');
+      await CapacitorState.updateMany({ deviceId: trimmedOldId }, { $set: { deviceId: trimmedNewId } });
+    }
+
+    const updates = {};
+    if (deviceName !== undefined) updates.deviceName = String(deviceName).trim();
+    if (capacitorCount !== undefined) updates.capacitorCount = parseInt(capacitorCount, 10);
+    if (isActive !== undefined) updates.isActive = Boolean(isActive);
+    if (deviceType !== undefined) updates.deviceType = normalizeDeviceType(deviceType);
+
+    const updated = await Device.findOneAndUpdate(
+      { deviceId: trimmedNewId },
+      { $set: updates },
+      { upsert: true, returnDocument: 'after' }
+    ).lean();
+
+    res.json({ message: 'Device updated successfully', device: updated });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

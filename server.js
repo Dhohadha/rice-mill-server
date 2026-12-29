@@ -248,6 +248,13 @@ mongoose.connect(process.env.MONGODB_URI || MONGO_URI, {
         console.log(`🔧 Normalized ${m2FixedTotal} unscaled Meter 2 Wh/VAh entries to kWh/kVAh`);
       }
 
+      // Remove inconsistent 27/12/2026 DailyUsage data from database
+      const dec27Start = getISTMidnight('2026-12-27');
+      const dec27Deleted = await DailyUsage.deleteMany({ date: dec27Start });
+      if ((dec27Deleted.deletedCount || 0) > 0) {
+        console.log(`🧹 Removed ${dec27Deleted.deletedCount} inconsistent DailyUsage record(s) for 2026-12-27`);
+      }
+
       // Remove early mixed /1000 transition records for MS device 864180055652585 (<100000) so deltas stay consistent
       const msMixedCleanup = await MeterData.deleteMany({
         deviceId: '864180055652585',
@@ -1266,6 +1273,7 @@ cron.schedule('0 0 * * *', async () => {
         const minKW = await getDayExtreme('KW', 1, true);
         const hourlyBreakdown = await computeHourlyDeviceBreakdown(deviceId, yesterday);
         const halfHourSnapshots = await computeHalfHourSnapshots(deviceId, yesterday);
+        const shiftData = await computeShiftsForDate(deviceId, yesterday, halfHourSnapshots);
 
         await DailyUsage.updateOne(
           { date: yesterday, deviceId },
@@ -1281,6 +1289,8 @@ cron.schedule('0 0 * * *', async () => {
             minKW: minKW ? minKW.KW : 0,
             minKWTime: minKW ? minKW.timestamp : null,
             avgPF: (stats.length > 0) ? (stats[0].avgPF || 0) : 0,
+            dayShift: shiftData.dayShift,
+            nightShift: shiftData.nightShift,
             hourlyBreakdown,
             halfHourSnapshots
           },
@@ -1920,6 +1930,9 @@ app.get('/api/analysis/historical-usage', async (req, res) => {
       
       for (let i = limit - 1; i >= 0; i--) {
         const targetDate = getISTMidnight(new Date(Date.now() - i * 24 * 60 * 60 * 1000));
+        const dateKey = new Date(targetDate).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+        if (dateKey === '2026-12-27') continue;
+
         const istDayName = new Intl.DateTimeFormat('en-US', {
           timeZone: 'Asia/Kolkata',
           weekday: 'short'
@@ -2137,86 +2150,158 @@ app.get('/api/analysis/time-range-usage', async (req, res) => {
   }
 });
 
+async function computeShiftsForDate(deviceId, targetDateInput, precomputedSnaps = null) {
+  const now = new Date();
+  const todayStart = getISTMidnight(now);
+  const targetDate = getISTMidnight(targetDateInput || now);
+  const prevDate = getISTMidnight(new Date(targetDate.getTime() - 24 * 60 * 60 * 1000));
+  const isToday = targetDate.getTime() >= todayStart.getTime();
+
+  const calcDeltaFromPoints = (points) => {
+    let prevKwh = null;
+    let prevKvah = null;
+    let consumedKwh = 0;
+    let consumedKvah = 0;
+
+    for (const pt of points) {
+      if (!pt) continue;
+      const curKwh = Number(pt.KWH ?? pt.kwh ?? 0);
+      if (curKwh > 0) {
+        if (prevKwh === null) {
+          prevKwh = curKwh;
+        } else if (curKwh >= prevKwh) {
+          consumedKwh += (curKwh - prevKwh);
+          prevKwh = curKwh;
+        } else if (curKwh < prevKwh * 0.5) {
+          consumedKwh += curKwh;
+          prevKwh = curKwh;
+        }
+      }
+
+      const curKvah = Number(pt.KVAH ?? pt.kvah ?? 0);
+      if (curKvah > 0) {
+        if (prevKvah === null) {
+          prevKvah = curKvah;
+        } else if (curKvah >= prevKvah) {
+          consumedKvah += (curKvah - prevKvah);
+          prevKvah = curKvah;
+        } else if (curKvah < prevKvah * 0.5) {
+          consumedKvah += curKvah;
+          prevKvah = curKvah;
+        }
+      }
+    }
+
+    return {
+      kvah: parseFloat(consumedKvah.toFixed(2)),
+      kwh: parseFloat(consumedKwh.toFixed(2))
+    };
+  };
+
+  const calcWindowFromRaw = async (startTs, endTs) => {
+    if (now <= startTs) return { kvah: 0, kwh: 0 };
+    const effectiveEnd = now < endTs ? now : endTs;
+    const points = await MeterData.find({
+      deviceId,
+      timestamp: { $gte: startTs, $lte: effectiveEnd }
+    })
+      .select('KWH KVAH -_id')
+      .sort({ timestamp: 1 })
+      .lean();
+    return calcDeltaFromPoints(points);
+  };
+
+  const eightAmTarget = new Date(targetDate.getTime() + 8 * 60 * 60 * 1000);
+  const eightPmTarget = new Date(targetDate.getTime() + 20 * 60 * 60 * 1000);
+  const eightPmPrev = new Date(prevDate.getTime() + 20 * 60 * 60 * 1000);
+
+  if (isToday) {
+    const [dayShift, nightShift, todayKwh, todayKvah] = await Promise.all([
+      calcWindowFromRaw(eightAmTarget, eightPmTarget),
+      calcWindowFromRaw(eightPmPrev, eightAmTarget),
+      calculateTodayConsumption(deviceId),
+      calculateTodayKvaConsumption(deviceId)
+    ]);
+    return {
+      dayShift,
+      nightShift,
+      today: {
+        kvah: parseFloat(Number(todayKvah || 0).toFixed(2)),
+        kwh: parseFloat(Number(todayKwh || 0).toFixed(2))
+      }
+    };
+  }
+
+  // Past date: check saved DailyUsage first
+  const [savedTarget, savedPrev] = await Promise.all([
+    DailyUsage.findOne({ deviceId, date: targetDate })
+      .select('dayShift nightShift halfHourSnapshots totalKWh totalKVAh')
+      .lean(),
+    DailyUsage.findOne({ deviceId, date: prevDate })
+      .select('halfHourSnapshots')
+      .lean()
+  ]);
+
+  const hasSavedShifts = savedTarget && savedTarget.dayShift && savedTarget.nightShift &&
+    ((savedTarget.dayShift.kvah || 0) > 0 || (savedTarget.nightShift.kvah || 0) > 0);
+  if (hasSavedShifts) {
+    return {
+      dayShift: savedTarget.dayShift,
+      nightShift: savedTarget.nightShift,
+      today: {
+        kvah: parseFloat(Number(savedTarget.totalKVAh || 0).toFixed(2)),
+        kwh: parseFloat(Number(savedTarget.totalKWh || 0).toFixed(2))
+      }
+    };
+  }
+
+  // Compute from raw MeterData if still within 48h TTL, else from halfHourSnapshots
+  let dayShift = await calcWindowFromRaw(eightAmTarget, eightPmTarget);
+  let nightShift = await calcWindowFromRaw(eightPmPrev, eightAmTarget);
+
+  const targetSnaps = precomputedSnaps ||
+    (savedTarget && Array.isArray(savedTarget.halfHourSnapshots) ? savedTarget.halfHourSnapshots : []);
+  const prevSnaps = savedPrev && Array.isArray(savedPrev.halfHourSnapshots) ? savedPrev.halfHourSnapshots : [];
+
+  if (dayShift.kvah === 0 && targetSnaps.length > 0) {
+    const daySnaps = targetSnaps.filter((s) => s.slot >= 16 && s.slot <= 40 && s.timestamp != null && (s.kvah > 0 || s.kwh > 0));
+    dayShift = calcDeltaFromPoints(daySnaps);
+  }
+  if (nightShift.kvah === 0 && (prevSnaps.length > 0 || targetSnaps.length > 0)) {
+    const prevPart = prevSnaps.filter((s) => s.slot >= 40 && s.slot <= 48 && s.timestamp != null && (s.kvah > 0 || s.kwh > 0));
+    const curPart = targetSnaps.filter((s) => s.slot >= 0 && s.slot <= 16 && s.timestamp != null && (s.kvah > 0 || s.kwh > 0));
+    nightShift = calcDeltaFromPoints([...prevPart, ...curPart]);
+  }
+
+  if (dayShift.kvah > 0 || nightShift.kvah > 0) {
+    await DailyUsage.updateOne(
+      { deviceId, date: targetDate },
+      { $set: { dayShift, nightShift } },
+      { upsert: true }
+    );
+  }
+
+  return {
+    dayShift,
+    nightShift,
+    today: {
+      kvah: parseFloat(Number(savedTarget?.totalKVAh || 0).toFixed(2)),
+      kwh: parseFloat(Number(savedTarget?.totalKWh || 0).toFixed(2))
+    }
+  };
+}
+
 // 1.7 Get MS Shift & Today Consumption Summary (8 AM-8 PM, 8 PM-8 AM, 00:00-Now IST)
 app.get('/api/analysis/ms-shift-summary', async (req, res) => {
   try {
-    const { deviceId } = req.query;
+    const { deviceId, date } = req.query;
     if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
 
-    const payload = await getCached(`ms-shifts:${deviceId}`, 30000, async () => {
-      const now = new Date();
-      const todayStart = getISTMidnight(now);
-      const yesterdayStart = new Date(todayStart.getTime() - 24 * 60 * 60 * 1000);
+    const targetDate = date ? getISTMidnight(date) : getISTMidnight(new Date());
+    const dateKey = new Date(targetDate).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
-      const eightAmToday = new Date(todayStart.getTime() + 8 * 60 * 60 * 1000);
-      const eightPmToday = new Date(todayStart.getTime() + 20 * 60 * 60 * 1000);
-      const eightPmYesterday = new Date(yesterdayStart.getTime() + 20 * 60 * 60 * 1000);
-
-      const calcWindow = async (startTs, endTs) => {
-        if (now <= startTs) return { kvah: 0, kwh: 0 };
-        const effectiveEnd = now < endTs ? now : endTs;
-        const points = await MeterData.find({
-          deviceId,
-          timestamp: { $gte: startTs, $lte: effectiveEnd }
-        })
-          .select('KWH KVAH -_id')
-          .sort({ timestamp: 1 })
-          .lean();
-
-        let prevKwh = null;
-        let prevKvah = null;
-        let consumedKwh = 0;
-        let consumedKvah = 0;
-
-        for (const pt of points) {
-          const curKwh = Number(pt.KWH || 0);
-          if (curKwh > 0) {
-            if (prevKwh === null) {
-              prevKwh = curKwh;
-            } else if (curKwh >= prevKwh) {
-              consumedKwh += (curKwh - prevKwh);
-              prevKwh = curKwh;
-            } else if (curKwh < prevKwh * 0.5) {
-              consumedKwh += curKwh;
-              prevKwh = curKwh;
-            }
-          }
-
-          const curKvah = Number(pt.KVAH || 0);
-          if (curKvah > 0) {
-            if (prevKvah === null) {
-              prevKvah = curKvah;
-            } else if (curKvah >= prevKvah) {
-              consumedKvah += (curKvah - prevKvah);
-              prevKvah = curKvah;
-            } else if (curKvah < prevKvah * 0.5) {
-              consumedKvah += curKvah;
-              prevKvah = curKvah;
-            }
-          }
-        }
-
-        return {
-          kvah: parseFloat(consumedKvah.toFixed(2)),
-          kwh: parseFloat(consumedKwh.toFixed(2))
-        };
-      };
-
-      const [dayShift, nightShift, todayKwh, todayKvah] = await Promise.all([
-        calcWindow(eightAmToday, eightPmToday),
-        calcWindow(eightPmYesterday, eightAmToday),
-        calculateTodayConsumption(deviceId),
-        calculateTodayKvaConsumption(deviceId)
-      ]);
-
-      return {
-        dayShift,
-        nightShift,
-        today: {
-          kvah: parseFloat(Number(todayKvah || 0).toFixed(2)),
-          kwh: parseFloat(Number(todayKwh || 0).toFixed(2))
-        }
-      };
+    const payload = await getCached(`ms-shifts:${deviceId}:${dateKey}`, 30000, async () => {
+      return await computeShiftsForDate(deviceId, targetDate);
     });
 
     res.json(payload);

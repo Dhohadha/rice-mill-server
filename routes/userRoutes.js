@@ -246,6 +246,19 @@ async function getHierarchicalUser(email) {
   return userObj;
 }
 
+// Admin Route: List all known devices (with deviceName) for assignment by name or ID
+router.get('/devices/catalog', async (req, res) => {
+  try {
+    const devices = await Device.find({})
+      .select('deviceId deviceName deviceType capacitorCount isActive -_id')
+      .sort({ deviceName: 1, deviceId: 1 })
+      .lean();
+    res.json(devices);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Admin Route: Register a new user
 router.post('/register', async (req, res) => {
   try {
@@ -370,14 +383,32 @@ router.get('/:email', async (req, res) => {
   }
 });
 
-// Admin Route: Add device to user
+// Admin Route: Add device to user (supports assigning by deviceId or deviceName, and setting deviceName)
 router.post('/:email/devices', async (req, res) => {
   try {
     const { email } = req.params;
-    const deviceId = req.body.deviceId ? req.body.deviceId.trim() : '';
+    const rawIdentifier = req.body.deviceId ? req.body.deviceId.trim() : '';
+    const requestedName = typeof req.body.deviceName === 'string' ? req.body.deviceName.trim() : '';
     const capacitorCount = req.body.capacitorCount ? parseInt(req.body.capacitorCount, 10) : 10;
     const deviceType = normalizeDeviceType(req.body.deviceType);
-    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+    if (!rawIdentifier && !requestedName) {
+      return res.status(400).json({ error: 'deviceId or deviceName is required' });
+    }
+
+    let deviceId = rawIdentifier;
+    if (rawIdentifier) {
+      const byId = await Device.findOne({ deviceId: rawIdentifier }).lean();
+      if (!byId) {
+        const escaped = rawIdentifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const byName = await Device.findOne({ deviceName: new RegExp(`^${escaped}$`, 'i') }).lean();
+        if (byName) deviceId = byName.deviceId;
+      }
+    } else {
+      const escaped = requestedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const byName = await Device.findOne({ deviceName: new RegExp(`^${escaped}$`, 'i') }).lean();
+      if (!byName) return res.status(404).json({ error: `No device found with name "${requestedName}"` });
+      deviceId = byName.deviceId;
+    }
 
     let user = await User.findOne({ email: email.toLowerCase() });
     if (!user) return res.status(404).json({ message: 'User not found' });
@@ -388,10 +419,15 @@ router.post('/:email/devices', async (req, res) => {
       modified = true;
     }
 
-    // Save capacitor count & deviceType for device
+    const deviceUpdates = { capacitorCount, deviceType };
+    if (requestedName) {
+      deviceUpdates.deviceName = requestedName;
+    }
+
+    // Save capacitor count, deviceType & optional deviceName for device
     await Device.findOneAndUpdate(
       { deviceId },
-      { $set: { capacitorCount, deviceType } },
+      { $set: deviceUpdates },
       { upsert: true, returnDocument: 'after' }
     );
 

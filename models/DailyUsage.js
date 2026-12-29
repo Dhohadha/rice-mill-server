@@ -36,6 +36,14 @@ const dailyUsageSchema = new mongoose.Schema({
   minKWTime: { type: Date },
   
   avgPF: { type: Number, default: 0 },
+  dayShift: {
+    kvah: { type: Number, default: 0 },
+    kwh: { type: Number, default: 0 }
+  },
+  nightShift: {
+    kvah: { type: Number, default: 0 },
+    kwh: { type: Number, default: 0 }
+  },
   hourlyBreakdown: { type: [hourlyEntrySchema], default: [] },
   halfHourSnapshots: { type: [halfHourSnapshotSchema], default: [] },
   

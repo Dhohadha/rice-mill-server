@@ -2137,6 +2137,94 @@ app.get('/api/analysis/time-range-usage', async (req, res) => {
   }
 });
 
+// 1.7 Get MS Shift & Today Consumption Summary (8 AM-8 PM, 8 PM-8 AM, 00:00-Now IST)
+app.get('/api/analysis/ms-shift-summary', async (req, res) => {
+  try {
+    const { deviceId } = req.query;
+    if (!deviceId) return res.status(400).json({ error: 'deviceId is required' });
+
+    const payload = await getCached(`ms-shifts:${deviceId}`, 30000, async () => {
+      const now = new Date();
+      const todayStart = getISTMidnight(now);
+      const yesterdayStart = new Date(todayStart.getTime() - 24 * 60 * 60 * 1000);
+
+      const eightAmToday = new Date(todayStart.getTime() + 8 * 60 * 60 * 1000);
+      const eightPmToday = new Date(todayStart.getTime() + 20 * 60 * 60 * 1000);
+      const eightPmYesterday = new Date(yesterdayStart.getTime() + 20 * 60 * 60 * 1000);
+
+      const calcWindow = async (startTs, endTs) => {
+        if (now <= startTs) return { kvah: 0, kwh: 0 };
+        const effectiveEnd = now < endTs ? now : endTs;
+        const points = await MeterData.find({
+          deviceId,
+          timestamp: { $gte: startTs, $lte: effectiveEnd }
+        })
+          .select('KWH KVAH -_id')
+          .sort({ timestamp: 1 })
+          .lean();
+
+        let prevKwh = null;
+        let prevKvah = null;
+        let consumedKwh = 0;
+        let consumedKvah = 0;
+
+        for (const pt of points) {
+          const curKwh = Number(pt.KWH || 0);
+          if (curKwh > 0) {
+            if (prevKwh === null) {
+              prevKwh = curKwh;
+            } else if (curKwh >= prevKwh) {
+              consumedKwh += (curKwh - prevKwh);
+              prevKwh = curKwh;
+            } else if (curKwh < prevKwh * 0.5) {
+              consumedKwh += curKwh;
+              prevKwh = curKwh;
+            }
+          }
+
+          const curKvah = Number(pt.KVAH || 0);
+          if (curKvah > 0) {
+            if (prevKvah === null) {
+              prevKvah = curKvah;
+            } else if (curKvah >= prevKvah) {
+              consumedKvah += (curKvah - prevKvah);
+              prevKvah = curKvah;
+            } else if (curKvah < prevKvah * 0.5) {
+              consumedKvah += curKvah;
+              prevKvah = curKvah;
+            }
+          }
+        }
+
+        return {
+          kvah: parseFloat(consumedKvah.toFixed(2)),
+          kwh: parseFloat(consumedKwh.toFixed(2))
+        };
+      };
+
+      const [dayShift, nightShift, todayKwh, todayKvah] = await Promise.all([
+        calcWindow(eightAmToday, eightPmToday),
+        calcWindow(eightPmYesterday, eightAmToday),
+        calculateTodayConsumption(deviceId),
+        calculateTodayKvaConsumption(deviceId)
+      ]);
+
+      return {
+        dayShift,
+        nightShift,
+        today: {
+          kvah: parseFloat(Number(todayKvah || 0).toFixed(2)),
+          kwh: parseFloat(Number(todayKwh || 0).toFixed(2))
+        }
+      };
+    });
+
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 2. Get Period Max/Min Stats (KVA, KW, PF)
 app.get('/api/analysis/period-stats', async (req, res) => {
   try {
